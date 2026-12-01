@@ -88,6 +88,8 @@ pub enum Command {
     Watch(WatchArgs),
     /// Keep live panes running, or send/diff. Bare form keeps every live pane.
     Supervise(SuperviseCli),
+    /// Fit every local tmux window to the most recent client viewport size.
+    Fit,
     #[command(name = "__tmux-child", hide = true)]
     TmuxChild(TmuxChildArgs),
 }
@@ -530,6 +532,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Attach(args) => dispatch_attach(args),
         Command::Watch(args) => dispatch_watch(args, "watch"),
         Command::Supervise(args) => dispatch_supervise(args),
+        Command::Fit => dispatch_fit(),
         Command::TmuxChild(args) => dispatch_tmux_child(args),
     }
 }
@@ -1200,6 +1203,11 @@ fn require_unix_live(command: &str) -> anyhow::Result<()> {
     anyhow::bail!(
         "al {command} is unsupported on this platform; live agent status requires Unix tmux"
     )
+}
+
+fn dispatch_fit() -> anyhow::Result<()> {
+    let windows = crate::tmux::fit_windows()?;
+    write_stdout_line(&format!("fitted {windows} windows"))
 }
 
 fn dispatch_tmux_child(args: TmuxChildArgs) -> anyhow::Result<()> {

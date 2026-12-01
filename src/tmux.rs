@@ -292,6 +292,82 @@ mod platform {
         )
     }
 
+    /// Fit every window on the current tmux server to the most recently
+    /// active client viewport, then restore automatic `window-size latest`
+    /// sizing. Fails without mutating anything when no client is attached.
+    pub fn fit_windows() -> Result<usize> {
+        let viewport = fit_tmux(&["display-message", "-p", "#{client_width} #{client_height}"])?;
+        if fit_dimensions(&viewport).is_none() {
+            bail!("al fit: no attached tmux client viewport");
+        }
+
+        let listing = fit_tmux(&["list-windows", "-a", "-F", "#{window_id}"])?;
+        let mut windows: Vec<String> = Vec::new();
+        for line in listing.split(|byte| *byte == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let id = std::str::from_utf8(line).context("parsing tmux window id")?;
+            if !fit_window_id(id) {
+                bail!("al fit: unexpected tmux window id");
+            }
+            if !windows.iter().any(|seen| seen == id) {
+                windows.push(id.to_owned());
+            }
+        }
+
+        fit_tmux(&["set-window-option", "-g", "window-size", "latest"])?;
+        for window in &windows {
+            fit_tmux(&["set-window-option", "-t", window, "window-size", "latest"])?;
+        }
+
+        let geometry = fit_tmux(&["display-message", "-p", "#{window_width} #{window_height}"])?;
+        let Some((width, height)) = fit_dimensions(&geometry) else {
+            bail!("al fit: no attached tmux client viewport");
+        };
+        let width = width.to_string();
+        let height = height.to_string();
+        for window in &windows {
+            fit_tmux(&["resize-window", "-t", window, "-x", &width, "-y", &height])?;
+            fit_tmux(&["set-window-option", "-t", window, "window-size", "latest"])?;
+        }
+        Ok(windows.len())
+    }
+
+    fn fit_window_id(id: &str) -> bool {
+        let Some(digits) = id.strip_prefix('@') else {
+            return false;
+        };
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    }
+
+    fn fit_dimensions(output: &[u8]) -> Option<(u32, u32)> {
+        let text = std::str::from_utf8(output).ok()?;
+        let mut parts = text.split_whitespace();
+        let width: u32 = parts.next()?.parse().ok()?;
+        let height: u32 = parts.next()?.parse().ok()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        Some((width, height))
+    }
+
+    fn fit_tmux(args: &[&str]) -> Result<Vec<u8>> {
+        let output = Command::new("tmux")
+            .args(args)
+            .output()
+            .context("executing tmux")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                bail!("tmux {} failed with status {}", args[0], output.status);
+            }
+            bail!("tmux {} failed: {detail}", args[0]);
+        }
+        Ok(output.stdout)
+    }
+
     /// Build the exact-argv request for a launcher command: `env`-prefixed argv
     /// derived from the spec's environment edits, the spec's cwd (or the current
     /// directory), and an optional exact-argv fallback.
@@ -3184,12 +3260,17 @@ mod platform {
         unsupported()
     }
 
+    /// Reject `fit_windows` on platforms where tmux integration is unavailable.
+    pub fn fit_windows() -> Result<usize> {
+        unsupported()
+    }
+
     fn unsupported<T>() -> Result<T> {
         bail!(UNSUPPORTED)
     }
 }
 
 pub use platform::{
-    CommandMode, NamedWindow, Request, attach_session, run, run_argv, run_child, run_exact,
-    run_batch_windows, run_exact_fallback, run_named_windows,
+    CommandMode, NamedWindow, Request, attach_session, fit_windows, run, run_argv, run_batch_windows,
+    run_child, run_exact, run_exact_fallback, run_named_windows,
 };
