@@ -137,6 +137,7 @@ pub enum LaunchPlan {
     },
     Tmux {
         session: String,
+        unique_session: bool,
         command: CommandSpec,
         fallback: Option<CommandSpec>,
     },
@@ -592,6 +593,7 @@ pub fn build_launcher(
     }
 
     let repo_root = find_repo_root(cwd);
+    let is_fork = is_fork_invocation(kind, &common.args);
     // Local builds receive the protected tail appended to the tool args without
     // the `--` delimiter, preserving the established local passthrough behavior.
     let mut local_args = common.args;
@@ -611,14 +613,44 @@ pub fn build_launcher(
                 fallback.env_remove.push(os("NO_COLOR"));
             }
         }
-        let session = tmux_session_name(kind.as_str(), repo_root.as_deref(), cwd);
+        let base_session = tmux_session_name(kind.as_str(), repo_root.as_deref(), cwd);
+        let (session, unique_session) = if is_fork {
+            (format!("{base_session}-fork"), true)
+        } else {
+            (base_session, false)
+        };
         plan = LaunchPlan::Tmux {
             session,
+            unique_session,
             command,
             fallback,
         };
     }
     Ok(plan)
+}
+
+fn is_fork_invocation(kind: LauncherKind, args: &[OsString]) -> bool {
+    let Some(first) = args.first() else {
+        return false;
+    };
+    if first == "--fork"
+        || (first == "fork"
+            && matches!(
+                kind,
+                LauncherKind::Codex
+                    | LauncherKind::Dsh
+                    | LauncherKind::DshTui
+                    | LauncherKind::DshWeb
+            ))
+    {
+        return true;
+    }
+    let is_selector = first == "--session"
+        || (first == "--resume" && matches!(kind, LauncherKind::Droid | LauncherKind::Claude));
+    is_selector
+        && args
+            .get(2)
+            .is_some_and(|arg| arg == "--fork" || arg == "fork")
 }
 
 #[derive(Debug)]
@@ -762,9 +794,9 @@ fn build_local(
     repo_root: Option<&Path>,
 ) -> Result<LaunchPlan> {
     match kind {
-        LauncherKind::Omp => build_omp(args, home),
-        LauncherKind::Pi => build_pi(args, home),
-        LauncherKind::Rpi => build_rpi(args, home),
+        LauncherKind::Omp => build_omp(args, home, cwd),
+        LauncherKind::Pi => build_pi(args, home, cwd),
+        LauncherKind::Rpi => build_rpi(args, home, cwd),
         LauncherKind::Grok => build_grok(args, home, repo_root),
         LauncherKind::Droid => build_droid(args, home, repo_root),
         LauncherKind::Codex => build_codex(args),
@@ -786,7 +818,7 @@ fn build_local(
     })
 }
 
-fn build_omp(args: &[OsString], home: &Path) -> Result<LaunchPlan> {
+fn build_omp(args: &[OsString], home: &Path, cwd: &Path) -> Result<LaunchPlan> {
     let command = if args.is_empty() {
         command("omp", [os("--continue")])
     } else if args[0] == "--session" {
@@ -806,11 +838,13 @@ fn build_omp(args: &[OsString], home: &Path) -> Result<LaunchPlan> {
             Some(session) => session.clone(),
             None => {
                 let root = home.join(".omp/agent/sessions");
-                latest_jsonl(&root, true)
+                let dirs = omp_cwd_session_dirs(&root, home, cwd);
+                let primary_dir = dirs.first().cloned().unwrap_or(root);
+                latest_jsonl_in_dirs(&dirs)
                     .map(PathBuf::into_os_string)
                     .ok_or(LauncherError::NoSession {
                         launcher: LauncherKind::Omp.as_str(),
-                        root,
+                        root: primary_dir,
                         code: 1,
                     })?
             }
@@ -824,23 +858,25 @@ fn build_omp(args: &[OsString], home: &Path) -> Result<LaunchPlan> {
     Ok(LaunchPlan::Command(command))
 }
 
-fn build_pi(args: &[OsString], home: &Path) -> Result<LaunchPlan> {
+fn build_pi(args: &[OsString], home: &Path, cwd: &Path) -> Result<LaunchPlan> {
     let pi = resolve_launcher_executable("pi")?;
     Ok(LaunchPlan::Command(build_pi_family(
         LauncherKind::Pi,
         pi,
         args,
         home,
+        cwd,
     )?))
 }
 
-fn build_rpi(args: &[OsString], home: &Path) -> Result<LaunchPlan> {
+fn build_rpi(args: &[OsString], home: &Path, cwd: &Path) -> Result<LaunchPlan> {
     let rpi = resolve_rpi_launcher_executable(home)?;
     Ok(LaunchPlan::Command(build_pi_family(
         LauncherKind::Rpi,
         rpi,
         args,
         home,
+        cwd,
     )?))
 }
 
@@ -849,6 +885,7 @@ fn build_pi_family(
     program: OsString,
     args: &[OsString],
     home: &Path,
+    cwd: &Path,
 ) -> Result<CommandSpec> {
     let command = if args.is_empty() {
         command(program, [os("--continue")])
@@ -872,9 +909,11 @@ fn build_pi_family(
                     LauncherKind::Rpi => home.join(".rpi/sessions"),
                     _ => pi_session_root(home),
                 };
-                let path = latest_jsonl(&root, true).ok_or_else(|| LauncherError::NoSession {
+                let dirs = pi_cwd_session_dirs(&root, cwd);
+                let primary_dir = dirs.first().cloned().unwrap_or(root);
+                let path = latest_jsonl_in_dirs(&dirs).ok_or_else(|| LauncherError::NoSession {
                     launcher: kind.as_str(),
-                    root: root.clone(),
+                    root: primary_dir,
                     code: 1,
                 })?;
                 path.into_os_string()
@@ -1473,7 +1512,6 @@ fn fork_dsh(home: &Path, selector: Option<&OsStr>, cwd: &Path) -> Result<String>
                             || fs::canonicalize(&row.cwd).ok().as_deref()
                                 == Some(canonical_cwd.as_path()))
                 })
-                .or_else(|| rows.first())
                 .ok_or_else(|| LauncherError::NoSession {
                     launcher: LauncherKind::Dsh.as_str(),
                     root,
@@ -1815,26 +1853,72 @@ fn latest_required_droid(home: &Path, repo_root: Option<&Path>) -> Result<OsStri
     })
 }
 
-fn latest_jsonl(root: &Path, recursive: bool) -> Option<PathBuf> {
+fn push_unique_path(dirs: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !dirs.contains(&candidate) {
+        dirs.push(candidate);
+    }
+}
+
+fn omp_cwd_session_dirs(root: &Path, home: &Path, cwd: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let tmp = env::temp_dir();
+    push_unique_path(
+        &mut dirs,
+        root.join(crate::formats::omp::encode_omp_cwd_with(cwd, home, &tmp)),
+    );
+    if let Ok(canonical) = fs::canonicalize(cwd) {
+        push_unique_path(
+            &mut dirs,
+            root.join(crate::formats::omp::encode_omp_cwd_with(
+                &canonical, home, &tmp,
+            )),
+        );
+    }
+    for legacy in pi_cwd_session_dirs(root, cwd) {
+        push_unique_path(&mut dirs, legacy);
+    }
+    dirs
+}
+
+fn pi_cwd_session_dirs(root: &Path, cwd: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(encoded) = crate::formats::pi::encode_cwd(cwd) {
+        push_unique_path(&mut dirs, root.join(encoded));
+    }
+    if let Ok(canonical) = fs::canonicalize(cwd) {
+        if let Ok(encoded) = crate::formats::pi::encode_cwd(&canonical) {
+            push_unique_path(&mut dirs, root.join(encoded));
+        }
+    }
+    dirs
+}
+
+fn latest_jsonl_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
     let mut latest: Option<(SystemTime, PathBuf)> = None;
-    let walker = if recursive {
-        WalkDir::new(root)
-    } else {
-        WalkDir::new(root).max_depth(1)
-    };
-    for entry in walker.into_iter().filter_map(std::result::Result::ok) {
-        if !entry.file_type().is_file() || entry.path().extension() != Some(OsStr::new("jsonl")) {
+    for dir in dirs {
+        if !dir.is_dir() {
             continue;
         }
-        let Some(modified) = entry
-            .metadata()
-            .ok()
-            .and_then(|metadata| metadata.modified().ok())
-        else {
-            continue;
-        };
-        if latest.as_ref().is_none_or(|(time, _)| modified > *time) {
-            latest = Some((modified, entry.into_path()));
+        for entry in WalkDir::new(dir)
+            .max_depth(1)
+            .into_iter()
+            .filter_map(std::result::Result::ok)
+        {
+            if !entry.file_type().is_file()
+                || entry.path().extension() != Some(OsStr::new("jsonl"))
+            {
+                continue;
+            }
+            let Some(modified) = entry
+                .metadata()
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+            else {
+                continue;
+            };
+            if latest.as_ref().is_none_or(|(time, _)| modified > *time) {
+                latest = Some((modified, entry.into_path()));
+            }
         }
     }
     latest.map(|(_, path)| path)
@@ -2016,9 +2100,10 @@ pub fn execute_plan(plan: &LaunchPlan) -> Result<i32> {
         }
         LaunchPlan::Tmux {
             session,
+            unique_session,
             command,
             fallback,
-        } => execute_tmux(session, command, fallback.as_ref()),
+        } => execute_tmux(session, *unique_session, command, fallback.as_ref()),
         LaunchPlan::Remote {
             host,
             repo_root,
@@ -2064,12 +2149,20 @@ fn execute_code_with_stderr(spec: &CommandSpec, stderr: Stdio) -> Result<i32> {
     Ok(exit_status_code(status))
 }
 
-fn execute_tmux(session: &str, spec: &CommandSpec, fallback: Option<&CommandSpec>) -> Result<i32> {
-    crate::tmux::run_exact_fallback(session, spec, fallback).map_err(|error| {
-        LauncherError::Execute {
-            program: os("tmux"),
-            source: io::Error::other(error),
-        }
+fn execute_tmux(
+    session: &str,
+    unique_session: bool,
+    spec: &CommandSpec,
+    fallback: Option<&CommandSpec>,
+) -> Result<i32> {
+    let result = if unique_session {
+        crate::tmux::run_exact_unique_fallback(session, spec, fallback)
+    } else {
+        crate::tmux::run_exact_fallback(session, spec, fallback)
+    };
+    result.map_err(|error| LauncherError::Execute {
+        program: os("tmux"),
+        source: io::Error::other(error),
     })
 }
 
@@ -2365,6 +2458,7 @@ mod tests {
             program.clone(),
             &strings(&["--session", "/tmp/session.jsonl", "prompt"]),
             temp.path(),
+            Path::new("/tmp"),
         )
         .unwrap();
         assert_eq!(resume.program, rpi.as_os_str());
@@ -2378,12 +2472,15 @@ mod tests {
             program.clone(),
             &strings(&["--fork", "session-id"]),
             temp.path(),
+            Path::new("/tmp"),
         )
         .unwrap();
         assert_eq!(fork.program, rpi.as_os_str());
         assert_eq!(fork.args, strings(&["--fork", "session-id"]));
 
-        let empty = build_pi_family(LauncherKind::Rpi, program, &[], temp.path()).unwrap();
+        let empty =
+            build_pi_family(LauncherKind::Rpi, program, &[], temp.path(), Path::new("/tmp"))
+                .unwrap();
         assert_eq!(empty.program, rpi.as_os_str());
         assert_eq!(empty.args, strings(&["--continue"]));
     }
@@ -2393,7 +2490,14 @@ mod tests {
     fn rpilo_implicit_fork_uses_latest_session_path() {
         let temp = TempDir::new().unwrap();
         let rpi = temp.path().join("managed-rpi/bin/rpi");
-        let session = temp.path().join(".rpi/sessions/project/session.jsonl");
+        let cwd = temp.path().join("workspace/project");
+        fs::create_dir_all(&cwd).unwrap();
+        let encoded = crate::formats::pi::encode_cwd(&cwd).unwrap();
+        let session = temp
+            .path()
+            .join(".rpi/sessions")
+            .join(encoded)
+            .join("session.jsonl");
         fs::create_dir_all(session.parent().unwrap()).unwrap();
         fs::write(&session, "{}\n").unwrap();
 
@@ -2402,6 +2506,7 @@ mod tests {
             rpi.clone().into_os_string(),
             &[os("--fork")],
             temp.path(),
+            &cwd,
         )
         .unwrap();
         assert_eq!(fork.program, rpi.as_os_str());
@@ -2870,6 +2975,7 @@ mod tests {
         .unwrap();
         let LaunchPlan::Tmux {
             session,
+            unique_session,
             command,
             fallback,
         } = plan
@@ -2877,6 +2983,7 @@ mod tests {
             panic!("expected tmux plan")
         };
         assert_eq!(session, "agyo-project");
+        assert!(!unique_session);
         assert_eq!(command.program, "agy");
         assert_eq!(
             command.args,
@@ -3131,8 +3238,11 @@ mod tests {
     fn rpilo_bare_fork_searches_rpi_sessions_not_pi() {
         let temp = TempDir::new().unwrap();
         let home = temp.path();
-        let rpi_dir = home.join(".rpi/sessions/proj");
-        let pi_dir = home.join(".pi/agent/sessions/proj");
+        let cwd = home.join("workspace/proj");
+        fs::create_dir_all(&cwd).unwrap();
+        let encoded = crate::formats::pi::encode_cwd(&cwd).unwrap();
+        let rpi_dir = home.join(".rpi/sessions").join(&encoded);
+        let pi_dir = home.join(".pi/agent/sessions").join(&encoded);
         fs::create_dir_all(&rpi_dir).unwrap();
         fs::create_dir_all(&pi_dir).unwrap();
         let rpi = rpi_dir.join("b.jsonl");
@@ -3140,12 +3250,14 @@ mod tests {
         fs::write(&rpi, b"{}\n").unwrap();
         fs::write(&pi, b"{}\n").unwrap();
 
-        let fork = build_pi_family(LauncherKind::Rpi, os("rpi"), &strings(&["--fork"]), home)
-            .unwrap();
+        let fork =
+            build_pi_family(LauncherKind::Rpi, os("rpi"), &strings(&["--fork"]), home, &cwd)
+                .unwrap();
         assert_eq!(fork.args, vec![os("--fork"), rpi.into_os_string()]);
 
-        let fork = build_pi_family(LauncherKind::Pi, os("pi"), &strings(&["--fork"]), home)
-            .unwrap();
+        let fork =
+            build_pi_family(LauncherKind::Pi, os("pi"), &strings(&["--fork"]), home, &cwd)
+                .unwrap();
         assert_eq!(fork.args, vec![os("--fork"), pi.into_os_string()]);
     }
 
@@ -3896,6 +4008,7 @@ mod tests {
             os("pi"),
             &strings(&["--session", "sid", "--fork"]),
             &test_home(),
+            Path::new("/tmp"),
         )
         .unwrap();
         assert_eq!(command.program, "pi");
@@ -3921,6 +4034,7 @@ mod tests {
             program,
             &strings(&["--session", "sid", "--fork"]),
             temp.path(),
+            Path::new("/tmp"),
         )
         .unwrap();
         assert_eq!(command.program, rpi.as_os_str());
@@ -4576,5 +4690,192 @@ mod tests {
         let discovered = catalog.discover(crate::domain::SourceTool::Dsh);
         assert_eq!(discovered.len(), 3, "two forks must create two fresh DSH sessions");
         assert!(discovered.contains(&original.path));
+
+        // Bare `--fork` from a different workspace must not fork another project's session.
+        let other = home.join("workspace/other");
+        fs::create_dir_all(&other).unwrap();
+        let err = build_launcher(LauncherKind::DshTui, &[os("--fork")], home, &other).unwrap_err();
+        assert!(matches!(err, LauncherError::NoSession { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn omlo_bare_fork_is_cwd_scoped_and_skips_subagent_dirs() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        let project_a = home.join("Projects/alpha");
+        let project_b = home.join("Projects/beta");
+        let project_empty = home.join("Projects/empty");
+        fs::create_dir_all(&project_a).unwrap();
+        fs::create_dir_all(&project_b).unwrap();
+        fs::create_dir_all(&project_empty).unwrap();
+
+        let sessions_root = home.join(".omp/agent/sessions");
+        let dir_a = sessions_root.join(crate::formats::omp::encode_omp_cwd_with(
+            &project_a,
+            home,
+            &env::temp_dir(),
+        ));
+        let dir_b = sessions_root.join(crate::formats::omp::encode_omp_cwd_with(
+            &project_b,
+            home,
+            &env::temp_dir(),
+        ));
+        let subagent_dir = dir_a.join("2026-12-10T01-00-00Z_parent");
+        fs::create_dir_all(&subagent_dir).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let alpha_session = dir_a.join("2026-12-10T01-00-00Z_alpha.jsonl");
+        fs::write(&alpha_session, b"{}\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Newer subagent transcript inside project A's subdir must be ignored.
+        fs::write(subagent_dir.join("subagent.jsonl"), b"{}\n").unwrap();
+        // Newer top-level session in another project must be ignored.
+        fs::write(dir_b.join("2026-12-10T02-00-00Z_beta.jsonl"), b"{}\n").unwrap();
+
+        let plan = build_launcher(LauncherKind::Omp, &[os("--fork")], home, &project_a).unwrap();
+        assert_eq!(
+            plan,
+            LaunchPlan::Command(command("omp", [os("--fork"), alpha_session.into_os_string()]))
+        );
+
+        // A workspace with no OMP session must fail closed rather than forking another project.
+        let err = build_launcher(LauncherKind::Omp, &[os("--fork")], home, &project_empty)
+            .unwrap_err();
+        assert!(matches!(err, LauncherError::NoSession { .. }), "{err:?}");
+
+        // Explicit `--fork <id>` or `--session <id> --fork` still works from an empty workspace.
+        let explicit = build_launcher(
+            LauncherKind::Omp,
+            &strings(&["--fork", "explicit-id"]),
+            home,
+            &project_empty,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit,
+            LaunchPlan::Command(command("omp", [os("--fork"), os("explicit-id")]))
+        );
+        let explicit_session = build_launcher(
+            LauncherKind::Omp,
+            &strings(&["--session", "explicit-id", "--fork"]),
+            home,
+            &project_empty,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_session,
+            LaunchPlan::Command(command("omp", [os("--fork"), os("explicit-id")]))
+        );
+    }
+
+    #[test]
+    fn tmux_fork_uses_distinct_unique_session_name() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        let project = home.join("Projects/demo");
+        fs::create_dir_all(&project).unwrap();
+        let omp_dir = home.join(".omp/agent/sessions").join(
+            crate::formats::omp::encode_omp_cwd_with(&project, home, &env::temp_dir()),
+        );
+        fs::create_dir_all(&omp_dir).unwrap();
+        let omp_session = omp_dir.join("latest.jsonl");
+        fs::write(&omp_session, b"{}\n").unwrap();
+
+        let normal = build_launcher(LauncherKind::Omp, &[os("--tmux")], home, &project).unwrap();
+        match normal {
+            LaunchPlan::Tmux {
+                session,
+                unique_session,
+                ..
+            } => {
+                assert_eq!(session, "omlo-demo");
+                assert!(!unique_session);
+            }
+            other => panic!("expected tmux plan, got {other:?}"),
+        }
+
+        let bare_fork = build_launcher(
+            LauncherKind::Omp,
+            &strings(&["--tmux", "--fork"]),
+            home,
+            &project,
+        )
+        .unwrap();
+        match bare_fork {
+            LaunchPlan::Tmux {
+                session,
+                unique_session,
+                command,
+                ..
+            } => {
+                assert_eq!(session, "omlo-demo-fork");
+                assert!(unique_session);
+                assert_eq!(
+                    command.args,
+                    vec![os("--fork"), omp_session.into_os_string()]
+                );
+            }
+            other => panic!("expected tmux fork plan, got {other:?}"),
+        }
+
+        let session_fork = build_launcher(
+            LauncherKind::Omp,
+            &strings(&["--tmux", "--session=sid-1", "--fork"]),
+            home,
+            &project,
+        )
+        .unwrap();
+        match session_fork {
+            LaunchPlan::Tmux {
+                session,
+                unique_session,
+                command,
+                ..
+            } => {
+                assert_eq!(session, "omlo-demo-fork");
+                assert!(unique_session);
+                assert_eq!(command.args, strings(&["--fork", "sid-1"]));
+            }
+            other => panic!("expected tmux session fork plan, got {other:?}"),
+        }
+
+        let codex_fork = build_launcher(
+            LauncherKind::Codex,
+            &strings(&["--tmux", "fork"]),
+            home,
+            &project,
+        )
+        .unwrap();
+        match codex_fork {
+            LaunchPlan::Tmux {
+                session,
+                unique_session,
+                ..
+            } => {
+                assert_eq!(session, "colo-demo-fork");
+                assert!(unique_session);
+            }
+            other => panic!("expected tmux codex fork plan, got {other:?}"),
+        }
+
+        // `--fork` after `--` is a protected tool argument, not a launcher fork.
+        let literal_tail = build_launcher(
+            LauncherKind::Omp,
+            &strings(&["--tmux", "--", "--fork"]),
+            home,
+            &project,
+        )
+        .unwrap();
+        match literal_tail {
+            LaunchPlan::Tmux {
+                session,
+                unique_session,
+                ..
+            } => {
+                assert_eq!(session, "omlo-demo");
+                assert!(!unique_session);
+            }
+            other => panic!("expected tmux non-fork plan, got {other:?}"),
+        }
     }
 }

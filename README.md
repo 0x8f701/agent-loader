@@ -36,7 +36,7 @@ The installer verifies every download against the release's `SHA256SUMS` and ins
 Pin a specific release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/0x8f701/agent-loader/main/install.sh | bash -s -- --version v0.13.0
+curl -fsSL https://raw.githubusercontent.com/0x8f701/agent-loader/main/install.sh | bash -s -- --version v0.13.1
 ```
 
 If `al` is not on PATH after installation, open a new terminal or use the full path printed during install.
@@ -340,14 +340,19 @@ Workflow: [`.github/workflows/release.yml`](.github/workflows/release.yml)
 ### Artifacts
 
 | Asset | Example |
-| macOS arm64 | `al-0.13.0-aarch64-apple-darwin.tar.gz` |
-| macOS x86_64 | `al-0.13.0-x86_64-apple-darwin.tar.gz` |
-| Linux x86_64 (glibc 2.31+) | `al-0.13.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux arm64 (glibc 2.31+) | `al-0.13.0-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows x86_64 | `al-0.13.0-x86_64-pc-windows-msvc.zip` |
+| macOS arm64 | `al-0.13.1-aarch64-apple-darwin.tar.gz` |
+| macOS x86_64 | `al-0.13.1-x86_64-apple-darwin.tar.gz` |
+| Linux x86_64 (glibc 2.31+) | `al-0.13.1-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux arm64 (glibc 2.31+) | `al-0.13.1-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows x86_64 | `al-0.13.1-x86_64-pc-windows-msvc.zip` |
 | Checksums | `SHA256SUMS` |
 
-The tag must match `Cargo.toml` version exactly (`v0.13.0` ↔ `0.13.0`) or the build fails.
+The tag must match `Cargo.toml` version exactly (`v0.13.1` ↔ `0.13.1`) or the build fails.
+
+### 0.13.1
+
+- Bare `--fork` on `al omlo`, `al pilo`, `al rpilo`, and `al dshlo|dshto|dshwo` now strictly selects the latest top-level session for the current working directory (`cwd`) and fails closed when none exists, instead of scanning globally or descending into subagent subdirectories. Explicit `--fork <id>` and `--session <id> --fork` still target the specified session across workspaces.
+- Launching a fork under `--tmux` (such as `al omlo --tmux --fork` or `--tmux --session <id> --fork`) now allocates a distinct `<tool>-<project>-fork` tmux session name and automatically appends `-2`, `-3`, ... on subsequent forks so each fork starts in its own tmux session without colliding with or attaching to an existing session.
 
 ### 0.13.0
 

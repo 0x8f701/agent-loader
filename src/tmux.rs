@@ -217,6 +217,25 @@ mod platform {
         run(&exact_request(session, primary, fallback)?)
     }
 
+    /// Launch a single-window tmux session using `session` or the first free
+    /// `<session>-2`, `<session>-3`, ... name so repeated forks never collide
+    /// with or attach to an existing session.
+    pub fn run_exact_unique_fallback(
+        session: &str,
+        primary: &crate::launcher::CommandSpec,
+        fallback: Option<&crate::launcher::CommandSpec>,
+    ) -> Result<i32> {
+        let request = exact_request(session, primary, fallback)?;
+        let environment = RunEnvironment {
+            inside_tmux: inside_requested_tmux(&request),
+            executable: tmux_child_executable()?,
+            shell: login_shell(),
+            startup_timeout: startup_timeout()?,
+            process_id: std::process::id(),
+        };
+        run_exact_unique_with(request, &environment, &mut SystemExecutor)
+    }
+
     /// One named window in a multi-window tmux session created by `al new`.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct NamedWindow {
@@ -619,6 +638,21 @@ mod platform {
                 exact_session_target(&request.session),
             ],
         )
+    }
+
+    fn run_exact_unique_with<E: Executor>(
+        mut request: Request,
+        environment: &RunEnvironment,
+        executor: &mut E,
+    ) -> Result<i32> {
+        let base = request.session.clone();
+        let mut suffix = 2_u64;
+        while has_session(&request, executor, &request.session)? {
+            request.session = base.clone();
+            request.session.push(format!("-{suffix}"));
+            suffix += 1;
+        }
+        run_with(&request, environment, executor)
     }
 
     fn run_batch_windows_with<E: Executor>(
@@ -3154,6 +3188,30 @@ mod platform {
                 "unready session must be explicitly killed on timeout"
             );
         }
+
+        #[test]
+        fn run_exact_unique_appends_numeric_suffix_when_fork_session_exists() {
+            let request = request(&["-s", "omlo-demo-fork", "--", "omp", "--fork", "s1"]);
+            let mut recorder = Recorder {
+                sessions: HashSet::from([os("omlo-demo-fork"), os("omlo-demo-fork-2")]),
+                ..Default::default()
+            };
+            let status = run_exact_unique_with(request, &environment(false), &mut recorder).unwrap();
+            assert_eq!(status, 0);
+            assert!(
+                recorder.sessions.contains(&os("omlo-demo-fork-3")),
+                "third fork should allocate omlo-demo-fork-3, sessions={:?}",
+                recorder.sessions
+            );
+            assert!(
+                recorder.sessions.contains(&os("omlo-demo-fork")),
+                "existing fork session must remain untouched"
+            );
+            assert!(
+                recorder.sessions.contains(&os("omlo-demo-fork-2")),
+                "second existing fork session must remain untouched"
+            );
+        }
     }
 }
 
@@ -3223,6 +3281,14 @@ mod platform {
         unsupported()
     }
 
+    pub fn run_exact_unique_fallback(
+        _session: &str,
+        _primary: &crate::launcher::CommandSpec,
+        _fallback: Option<&crate::launcher::CommandSpec>,
+    ) -> Result<i32> {
+        unsupported()
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct NamedWindow {
         pub name: String,
@@ -3272,5 +3338,5 @@ mod platform {
 
 pub use platform::{
     CommandMode, NamedWindow, Request, attach_session, fit_windows, run, run_argv, run_batch_windows,
-    run_child, run_exact, run_exact_fallback, run_named_windows,
+    run_child, run_exact, run_exact_fallback, run_exact_unique_fallback, run_named_windows,
 };
