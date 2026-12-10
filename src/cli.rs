@@ -45,6 +45,11 @@ fn restore_raw_tail(cli: &mut Cli, arguments: &[OsString]) {
             | "agentlo"
             | "agyo"
             | "oclo"
+            | "octo"
+            | "ocwo"
+            | "dshlo"
+            | "dshto"
+            | "dshwo"
     ) {
         return;
     }
@@ -58,7 +63,11 @@ fn restore_raw_tail(cli: &mut Cli, arguments: &[OsString]) {
         | Some(Command::Cclo(tail))
         | Some(Command::Agentlo(tail))
         | Some(Command::Agyo(tail))
-        | Some(Command::Oclo(tail)) => tail,
+        | Some(Command::Oclo(tail))
+        | Some(Command::Ocwo(tail))
+        | Some(Command::Dshlo(tail))
+        | Some(Command::Dshto(tail))
+        | Some(Command::Dshwo(tail)) => tail,
         _ => return,
     };
     tail.argv = arguments[2..].to_vec();
@@ -75,7 +84,12 @@ pub enum Command {
     Cclo(RawTail),
     Agentlo(RawTail),
     Agyo(RawTail),
+    #[command(visible_alias = "octo")]
     Oclo(RawTail),
+    Ocwo(RawTail),
+    Dshlo(RawTail),
+    Dshto(RawTail),
+    Dshwo(RawTail),
     New(NewProjectArgs),
     /// Launch one or more coding agents, optionally inside a new tmux session.
     Launch(LaunchArgs),
@@ -526,6 +540,18 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Oclo(args) => {
             dispatch_launcher(crate::launcher::LauncherKind::OpenCode, args.argv)
         }
+        Command::Ocwo(args) => {
+            dispatch_launcher(crate::launcher::LauncherKind::OpenCodeWeb, args.argv)
+        }
+        Command::Dshlo(args) => {
+            dispatch_launcher(crate::launcher::LauncherKind::Dsh, args.argv)
+        }
+        Command::Dshto(args) => {
+            dispatch_launcher(crate::launcher::LauncherKind::DshTui, args.argv)
+        }
+        Command::Dshwo(args) => {
+            dispatch_launcher(crate::launcher::LauncherKind::DshWeb, args.argv)
+        }
         Command::New(args) => dispatch_new(args),
         Command::Launch(args) => dispatch_launch(args),
         Command::List(args) => dispatch_live_list(args),
@@ -873,6 +899,11 @@ fn emit_session(
     if target == TargetTool::OpenCode && output.is_none() {
         context.roots.opencode = crate::sessions::Catalog::from_env()?.opencode_database()?;
     }
+    if target == TargetTool::Dsh && output.is_none() {
+        context.roots.dsh = crate::sessions::Catalog::from_env()?
+            .root_for_tool(SourceTool::Dsh)
+            .path;
+    }
     crate::emit::emit(session, target, &context)
 }
 
@@ -916,7 +947,7 @@ fn dispatch_session_launch(
         prepare_session_launch(&session, target, same_format, print_command, fork, &home)?;
 
     let mut plan = if fork && !same_format {
-        if matches!(target, TargetTool::Claude | TargetTool::OpenCode) {
+        if matches!(target, TargetTool::Claude | TargetTool::OpenCode | TargetTool::Dsh) {
             crate::launcher::LaunchPlan::Command(crate::launcher::native_resume(
                 target,
                 &path,
@@ -933,7 +964,7 @@ fn dispatch_session_launch(
                 TargetTool::Codex | TargetTool::Grok => {
                     vec![OsString::from("--session"), OsString::from(&session_id)]
                 }
-                TargetTool::Claude | TargetTool::OpenCode => unreachable!(),
+                TargetTool::Claude | TargetTool::OpenCode | TargetTool::Dsh => unreachable!(),
                 TargetTool::Agent => unreachable!("Agent cross-format launch rejected"),
                 TargetTool::Antigravity => {
                     vec![OsString::from("--session"), OsString::from(&session_id)]
@@ -942,13 +973,14 @@ fn dispatch_session_launch(
             crate::launcher::build_launcher(kind, &args, &home, &std::env::current_dir()?)?
         }
     } else {
-        // Antigravity forks arrive through an emitted clone with a fresh ID and
-        // resume it; every other tool keeps its native fork flag, including on
-        // rematerialized legacy copies. An OpenCode launch that emitted and
-        // imported a fresh-ID clone resumes that clone — forking it again would
+        // Antigravity and DSH (`dsh web`) have no native fork flag: forks
+        // arrive through an emitted clone with a fresh ID and resume it; every
+        // other tool keeps its native fork flag, including on rematerialized
+        // legacy copies. An OpenCode launch that emitted and imported a
+        // fresh-ID clone resumes that clone — forking it again would
         // double-fork.
         let command = if fork
-            && target != TargetTool::Antigravity
+            && !matches!(target, TargetTool::Antigravity | TargetTool::Dsh)
             && !(target == TargetTool::OpenCode && created_output.is_some())
         {
             crate::launcher::native_fork(target, &path, &session_id, &home)
@@ -998,9 +1030,13 @@ fn prepare_session_launch(
             _ => false,
         };
 
-    // Antigravity has no native fork flag: a same-format fork emits a cloned
-    // conversation with a fresh ID, then resumes it like any emitted copy.
-    if same_format && !rematerialize_legacy && !(fork && target == TargetTool::Antigravity) {
+    // Antigravity and DSH (`dsh web`) have no native fork flag: a same-format
+    // fork emits a cloned session with a fresh ID, then opens it like any
+    // emitted copy.
+    if same_format
+        && !rematerialize_legacy
+        && !(fork && matches!(target, TargetTool::Antigravity | TargetTool::Dsh))
+    {
         // OpenCode export JSON is a portable file, not a catalog session:
         // emitting produces a fresh-ID clone imported into the native store.
         // A virtual database ref already is a native session and resumes/forks
@@ -1077,6 +1113,7 @@ fn launcher_kind_for_target(target: TargetTool) -> crate::launcher::LauncherKind
         TargetTool::Agent => crate::launcher::LauncherKind::Agent,
         TargetTool::Antigravity => crate::launcher::LauncherKind::Antigravity,
         TargetTool::OpenCode => crate::launcher::LauncherKind::OpenCode,
+        TargetTool::Dsh => crate::launcher::LauncherKind::Dsh,
     }
 }
 

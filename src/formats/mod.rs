@@ -47,6 +47,7 @@ pub(crate) mod antigravity_transfer;
 pub mod claude;
 pub mod codex;
 pub mod droid;
+pub mod dsh;
 pub mod grok;
 pub mod omp;
 pub mod pi;

@@ -58,6 +58,7 @@ pub fn tool_color(tool: SourceTool) -> &'static str {
         SourceTool::Agent => "\x1b[97m",
         SourceTool::Antigravity => "\x1b[36m",
         SourceTool::OpenCode => "\x1b[34m",
+        SourceTool::Dsh => "\x1b[32m",
     }
 }
 
@@ -267,6 +268,7 @@ pub fn target_tools_for_source(source: SourceTool) -> Vec<TargetTool> {
         TargetTool::Droid,
         TargetTool::Antigravity,
         TargetTool::OpenCode,
+        TargetTool::Dsh,
     ] {
         if !tools.contains(&candidate) {
             tools.push(candidate);
@@ -287,6 +289,7 @@ const fn source_to_target(source: SourceTool) -> TargetTool {
         SourceTool::Agent => TargetTool::Agent,
         SourceTool::Antigravity => TargetTool::Antigravity,
         SourceTool::OpenCode => TargetTool::OpenCode,
+        SourceTool::Dsh => TargetTool::Dsh,
     }
 }
 
@@ -1095,7 +1098,7 @@ mod tests {
     fn target_tools_grok_prefers_native_first() {
         let tools = target_tools_for_source(SourceTool::Grok);
         assert_eq!(tools[0], TargetTool::Grok);
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
     }
 
     #[test]
@@ -1103,7 +1106,7 @@ mod tests {
         let tools = target_tools_for_source(SourceTool::Pi);
         assert_eq!(tools[0], TargetTool::Rpi);
         assert_eq!(tools[1], TargetTool::Pi);
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
     }
 
     #[test]
@@ -1173,6 +1176,7 @@ mod tests {
                 TargetTool::Droid,
                 TargetTool::Antigravity,
                 TargetTool::OpenCode,
+                TargetTool::Dsh,
             ]
         );
     }
@@ -1192,6 +1196,7 @@ mod tests {
                 TargetTool::Pi,
                 TargetTool::Droid,
                 TargetTool::OpenCode,
+                TargetTool::Dsh,
             ]
         );
         assert!(!tools.contains(&TargetTool::Agent));
@@ -1212,6 +1217,7 @@ mod tests {
                 TargetTool::Droid,
                 TargetTool::Antigravity,
                 TargetTool::OpenCode,
+                TargetTool::Dsh,
             ]
         );
     }
@@ -1231,11 +1237,32 @@ mod tests {
                 TargetTool::Pi,
                 TargetTool::Droid,
                 TargetTool::Antigravity,
+                TargetTool::Dsh,
             ]
         );
         assert!(!tools.contains(&TargetTool::Agent));
     }
 
+    #[test]
+    fn target_tools_dsh_ordering() {
+        let tools = target_tools_for_source(SourceTool::Dsh);
+        assert_eq!(
+            tools,
+            vec![
+                TargetTool::Dsh,
+                TargetTool::Rpi,
+                TargetTool::Omp,
+                TargetTool::Codex,
+                TargetTool::Claude,
+                TargetTool::Grok,
+                TargetTool::Pi,
+                TargetTool::Droid,
+                TargetTool::Antigravity,
+                TargetTool::OpenCode,
+            ]
+        );
+        assert!(!tools.contains(&TargetTool::Agent));
+    }
 
     #[test]
     fn target_tools_non_agent_sources_keep_all_conversion_targets() {
@@ -1244,7 +1271,7 @@ mod tests {
             .filter(|source| *source != SourceTool::Agent)
         {
             let tools = target_tools_for_source(source);
-            assert_eq!(tools.len(), 9, "wrong count for {source:?}");
+            assert_eq!(tools.len(), 10, "wrong count for {source:?}");
             let set: HashSet<TargetTool> = tools.iter().copied().collect();
             assert!(set.contains(&TargetTool::Pi));
             assert!(set.contains(&TargetTool::Rpi));
@@ -1255,6 +1282,7 @@ mod tests {
             assert!(set.contains(&TargetTool::Grok));
             assert!(set.contains(&TargetTool::Antigravity));
             assert!(set.contains(&TargetTool::OpenCode));
+            assert!(set.contains(&TargetTool::Dsh));
             assert!(!set.contains(&TargetTool::Agent));
         }
     }

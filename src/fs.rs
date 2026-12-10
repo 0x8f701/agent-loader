@@ -190,8 +190,23 @@ pub fn is_agent_store(path: &Path, root: &Path) -> bool {
 /// directory. The file is flushed and synced before rename, and the directory is synced after
 /// rename. An existing regular file's permission bits are retained; symlinks and special files
 /// are rejected rather than followed or replaced.
-#[cfg(unix)]
 pub fn atomic_write_jsonl<T: Serialize>(path: &Path, records: &[T]) -> Result<()> {
+    let mut bytes = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut bytes, record).context("serializing JSONL record")?;
+        bytes.push(b'\n');
+    }
+    atomic_write_bytes(path, &bytes)
+}
+
+/// Atomically replaces `path` with raw `bytes`.
+///
+/// The temporary file and destination are addressed relative to a descriptor for the parent
+/// directory. The file is flushed and synced before rename, and the directory is synced after
+/// rename. An existing regular file's permission bits are retained; symlinks and special files
+/// are rejected rather than followed or replaced.
+#[cfg(unix)]
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let path = absolute_without_parent_components(path)
         .with_context(|| format!("validating output path {}", path.display()))?;
     let parent = path
@@ -225,18 +240,15 @@ pub fn atomic_write_jsonl<T: Serialize>(path: &Path, records: &[T]) -> Result<()
     let result = (|| -> Result<()> {
         {
             let mut writer = BufWriter::new(&mut temporary_file);
-            for record in records {
-                serde_json::to_writer(&mut writer, record).context("serializing JSONL record")?;
-                writer.write_all(b"\n").context("writing JSONL newline")?;
-            }
-            writer.flush().context("flushing temporary JSONL file")?;
+            writer.write_all(bytes).context("writing output bytes")?;
+            writer.flush().context("flushing temporary file")?;
         }
         temporary_file
             .set_permissions(Permissions::from_mode(mode))
-            .context("setting temporary JSONL file mode")?;
+            .context("setting temporary file mode")?;
         temporary_file
             .sync_all()
-            .context("syncing temporary JSONL file")?;
+            .context("syncing temporary file")?;
         rename_at(&parent_directory, &temporary_name, name)
             .with_context(|| format!("replacing output {}", path.display()))?;
         File::from(
@@ -256,7 +268,7 @@ pub fn atomic_write_jsonl<T: Serialize>(path: &Path, records: &[T]) -> Result<()
 }
 
 #[cfg(not(unix))]
-pub fn atomic_write_jsonl<T: Serialize>(path: &Path, records: &[T]) -> Result<()> {
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let path = absolute_without_parent_components(path)
         .with_context(|| format!("validating output path {}", path.display()))?;
     let parent = path
@@ -286,20 +298,17 @@ pub fn atomic_write_jsonl<T: Serialize>(path: &Path, records: &[T]) -> Result<()
     let result = (|| -> Result<()> {
         {
             let mut writer = BufWriter::new(&mut temporary_file);
-            for record in records {
-                serde_json::to_writer(&mut writer, record).context("serializing JSONL record")?;
-                writer.write_all(b"\n").context("writing JSONL newline")?;
-            }
-            writer.flush().context("flushing temporary JSONL file")?;
+            writer.write_all(bytes).context("writing output bytes")?;
+            writer.flush().context("flushing temporary file")?;
         }
         if let Some(permissions) = permissions {
             temporary_file
                 .set_permissions(permissions)
-                .context("setting temporary JSONL file permissions")?;
+                .context("setting temporary file permissions")?;
         }
         temporary_file
             .sync_all()
-            .context("syncing temporary JSONL file")?;
+            .context("syncing temporary file")?;
         validate_open_directory(&parent_directory)
             .with_context(|| format!("revalidating output directory {}", parent.display()))?;
         match inspect_entry_at(&parent_directory, name) {
@@ -327,6 +336,16 @@ pub fn atomic_write_jsonl<T: Serialize>(path: &Path, records: &[T]) -> Result<()
 /// provides no supported flush for the held read-only directory handle, so directory durability
 /// is intentionally not claimed there. `atomic_write_jsonl` remains the replacing writer.
 pub fn create_jsonl<T: Serialize>(path: &Path, records: &[T]) -> Result<()> {
+    let mut bytes = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut bytes, record).context("serializing JSONL record")?;
+        bytes.push(b'\n');
+    }
+    create_bytes(path, &bytes)
+}
+
+/// Publishes one file with raw `bytes` only when `path` does not already exist.
+pub fn create_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let path = absolute_without_parent_components(path)
         .with_context(|| format!("validating output path {}", path.display()))?;
     let parent = path
@@ -347,7 +366,7 @@ pub fn create_jsonl<T: Serialize>(path: &Path, records: &[T]) -> Result<()> {
         .with_context(|| format!("creating private staging directory in {}", parent.display()))?;
     let result = (|| -> Result<()> {
         let (temporary_name, temporary_file) = create_temporary_file_at(&staging_directory)
-            .context("creating staged JSONL file")?;
+            .context("creating staged output file")?;
         let written = (|| -> Result<()> {
             #[cfg(unix)]
             let mut temporary_file = File::from(temporary_file);
@@ -355,16 +374,12 @@ pub fn create_jsonl<T: Serialize>(path: &Path, records: &[T]) -> Result<()> {
             let mut temporary_file = temporary_file;
             {
                 let mut writer = BufWriter::new(&mut temporary_file);
-                for record in records {
-                    serde_json::to_writer(&mut writer, record)
-                        .context("serializing JSONL record")?;
-                    writer.write_all(b"\n").context("writing JSONL newline")?;
-                }
-                writer.flush().context("flushing temporary JSONL file")?;
+                writer.write_all(bytes).context("writing staged bytes")?;
+                writer.flush().context("flushing staged file")?;
             }
             temporary_file
                 .sync_all()
-                .context("syncing temporary JSONL file")?;
+                .context("syncing staged file")?;
             link_new_file(&staging_directory, &temporary_name, &parent_directory, name)
                 .with_context(|| format!("refusing to overwrite {}", path.display()))?;
             sync_directory(&parent_directory).context("syncing output directory")?;

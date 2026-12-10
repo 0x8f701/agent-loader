@@ -120,6 +120,7 @@ pub struct TargetRoots {
     pub antigravity: PathBuf,
     /// Physical OpenCode database, not a per-session export directory.
     pub opencode: PathBuf,
+    pub dsh: PathBuf,
 }
 
 impl TargetRoots {
@@ -134,6 +135,7 @@ impl TargetRoots {
             grok: home.join(".grok/sessions"),
             antigravity: home.join(".gemini/antigravity-cli/conversations"),
             opencode: home.join(".local/share/opencode/opencode.db"),
+            dsh: home.join(".dsh/sessions"),
         }
     }
 }
@@ -497,6 +499,23 @@ pub fn emit_with_defaults<D: EmitDefaults>(
         }
         TargetTool::Antigravity => {
             crate::formats::antigravity::write(session, &output, &session_id)?;
+        }
+        TargetTool::Dsh => {
+            if let Some(parent) = output
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating output directory {}", parent.display()))?;
+            }
+            let (header, events) = crate::formats::dsh::build_v4_records(
+                session,
+                &session_id,
+                cwd,
+                start.timestamp_millis(),
+                || defaults.next_uuid().to_string(),
+            );
+            crate::formats::dsh::write_new_records(&output, &header, &events)?;
         }
         TargetTool::Agent => unreachable!("Agent emission rejected before materialization"),
         TargetTool::OpenCode => unreachable!("OpenCode emission returns before materialization"),
@@ -1229,6 +1248,13 @@ fn normalize_output_path(target: TargetTool, output: &Path, session_id: &str) ->
         output.join("summary.json")
     } else if target == TargetTool::Antigravity && output.extension() != Some(OsStr::new("db")) {
         output.join(format!("{session_id}.db"))
+    } else if target == TargetTool::Dsh
+        && !matches!(
+            output.extension().and_then(OsStr::to_str),
+            Some("zstd" | "jsonl")
+        )
+    {
+        output.join(crate::formats::dsh::CURRENT_ZSTD_FILENAME)
     } else {
         output.to_path_buf()
     }
@@ -1307,6 +1333,12 @@ fn target_path(
             .roots
             .antigravity
             .join(format!("{session_id}.db")),
+        TargetTool::Dsh => context
+            .roots
+            .dsh
+            .join(crate::formats::dsh::project_dir_name(cwd)?)
+            .join(crate::formats::dsh::encode_segment(session_id)?)
+            .join(crate::formats::dsh::CURRENT_ZSTD_FILENAME),
         TargetTool::Agent => unreachable!("Agent emission rejected before path selection"),
         TargetTool::OpenCode => {
             unreachable!("OpenCode native import resolves before path selection")
@@ -2693,6 +2725,8 @@ mod tests {
                 assert_eq!(name, "summary.json");
             } else if target == TargetTool::Antigravity {
                 assert_eq!(name, format!("{}.db", emitted.session_id));
+            } else if target == TargetTool::Dsh {
+                assert_eq!(name, crate::formats::dsh::CURRENT_ZSTD_FILENAME);
             } else if matches!(target, TargetTool::Droid | TargetTool::Claude) {
                 assert_eq!(name, format!("{}.jsonl", emitted.session_id));
             } else if target.uses_pi_storage() || matches!(target, TargetTool::Omp) {

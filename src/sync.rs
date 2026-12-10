@@ -929,6 +929,14 @@ fn matches_tool_path(tool: SourceTool, path: &Path) -> bool {
         }
         SourceTool::Grok => depth == 3 && !os_ends_with(name, b".lock"),
         SourceTool::Antigravity => depth == 1 && path.extension() == Some(OsStr::new("db")),
+        SourceTool::Dsh => {
+            depth == 3
+                && path.components().next()
+                    != Some(std::path::Component::Normal(OsStr::new(".segments")))
+                && name.to_str().is_some_and(|name| {
+                    crate::formats::dsh::parse_canonical_log_filename(name).is_some()
+                })
+        }
         SourceTool::Agent | SourceTool::OpenCode => false,
     }
 }
@@ -952,6 +960,7 @@ fn remote_inventory_script(tool: SourceTool, root: &Path) -> Result<OsString> {
         SourceTool::Codex => "-type f -name 'rollout-*.jsonl'",
         SourceTool::Grok => "-mindepth 3 -maxdepth 3 -type f ! -name '*.lock'",
         SourceTool::Antigravity => "-mindepth 1 -maxdepth 1 -type f -name '*.db'",
+        SourceTool::Dsh => "-mindepth 3 -maxdepth 3 -type f ! -path './.segments/*' \\( -name 'session.jsonl' -o -name 'session.jsonl.zstd' -o -name 'session.v[1-9]*.jsonl' -o -name 'session.v[1-9]*.jsonl.zstd' \\)",
         SourceTool::Agent | SourceTool::OpenCode => "-false",
     });
     script.push(" -not -path '*/.rsync-partial/*' -printf '%P\\0'");
@@ -2939,4 +2948,27 @@ mod tests {
         assert!(executor.commands.is_empty());
     }
 
+    #[test]
+    fn dsh_sync_matches_only_canonical_jsonl_generations_outside_segments() {
+        assert!(matches_tool_path(
+            SourceTool::Dsh,
+            Path::new("--workspace-demo--/session-1/session.v4.jsonl.zstd")
+        ));
+        assert!(matches_tool_path(
+            SourceTool::Dsh,
+            Path::new("_no-cwd/session-1/session.jsonl")
+        ));
+        assert!(!matches_tool_path(
+            SourceTool::Dsh,
+            Path::new("--workspace-demo--/session-1/session.lock")
+        ));
+        assert!(!matches_tool_path(
+            SourceTool::Dsh,
+            Path::new(".segments/s1/session.v4.jsonl.zstd")
+        ));
+        assert!(!matches_tool_path(
+            SourceTool::Dsh,
+            Path::new("--workspace-demo--/session.v4.jsonl.zstd")
+        ));
+    }
 }

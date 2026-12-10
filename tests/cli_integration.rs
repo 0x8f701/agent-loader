@@ -3600,3 +3600,270 @@ fn tmux_capture(session: &str, tmpdir: &Path) -> String {
     );
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
+
+#[cfg(unix)]
+#[test]
+fn dsh_launcher_sessions_convert_open_fork_and_move_end_to_end() {
+    let home = TempDir::new().unwrap();
+    let bin = home.path().join("bin");
+    let log = home.path().join("dsh-argv.log");
+    write_fake_tool(
+        &bin,
+        "dsh",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log.display()
+        ),
+    );
+    let path = path_with(&bin);
+
+    // 1. `al dshwo`/`al dshlo` default to LAN `dsh web`, `al dshto` runs `dsh --profile tui`,
+    //    and `al ocwo` runs `opencode web --hostname 0.0.0.0`.
+    let oc_log = home.path().join("opencode-argv.log");
+    write_fake_tool(
+        &bin,
+        "opencode",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            oc_log.display()
+        ),
+    );
+    for args in [
+        &["dshlo"][..],
+        &["dshwo", "--port", "8080", "--no-open"][..],
+        &["dshwo", "--", "--host", "10.0.0.7"][..],
+        &["dshto"][..],
+        &["dshto", "--session", "s-123"][..],
+        &["dshlo", "headless", "check status"][..],
+    ] {
+        let out = run_with_env(
+            home.path(),
+            args,
+            &[
+                ("PATH", path.as_os_str()),
+                ("AL_DSH_WEB_HOST", OsStr::new("192.168.1.31")),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "al {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let recorded = fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "web --host 192.168.1.31",
+            "web --host 192.168.1.31 --port 8080 --no-open",
+            "web --host 10.0.0.7",
+            "--profile tui --continue",
+            "--profile tui --resume s-123",
+            "headless check status",
+        ]
+    );
+
+    for args in [
+        &["ocwo"][..],
+        &["ocwo", "--port", "4096"][..],
+        &["octo"][..],
+    ] {
+        let out = run_with_env(home.path(), args, &[("PATH", path.as_os_str())]);
+        assert!(
+            out.status.success(),
+            "al {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let oc_recorded = fs::read_to_string(&oc_log).unwrap();
+    let oc_lines: Vec<&str> = oc_recorded.lines().collect();
+    assert_eq!(
+        oc_lines,
+        vec![
+            "web --hostname 0.0.0.0",
+            "web --hostname 0.0.0.0 --port 4096",
+            "--continue",
+        ]
+    );
+
+    // 2. Emit a native DSH session and verify `al sessions list`, `search`, `open`, `fork`, `convert`, `move`.
+    let project_a = Path::new("/workspace/alpha");
+
+    let dsh_dir = home
+        .path()
+        .join(".dsh/sessions")
+        .join(agent_loader::formats::dsh::project_dir_name(project_a.to_str().unwrap()).unwrap())
+        .join("dsh-cli-1");
+    fs::create_dir_all(&dsh_dir).unwrap();
+    let dsh_file = dsh_dir.join(agent_loader::formats::dsh::CURRENT_ZSTD_FILENAME);
+    let header = serde_json::json!({
+        "type": "session",
+        "version": 4,
+        "id": "dsh-cli-1",
+        "createdAt": 1_796_119_200_000_i64,
+        "cwd": project_a.to_str().unwrap(),
+        "isSeeded": false,
+        "delegationDepth": 0
+    });
+    let events = vec![
+        serde_json::json!({
+            "type": "turn/start",
+            "seq": 0,
+            "time": 1_796_119_201_000_i64,
+            "data": { "turn": 1 }
+        }),
+        serde_json::json!({
+            "type": "user/message",
+            "seq": 1,
+            "time": 1_796_119_201_000_i64,
+            "surfaceOp": "append",
+            "data": {
+                "id": "u1",
+                "role": "user",
+                "content": [{ "type": "text", "text": "deepseek harness needle" }],
+                "source": { "kind": "user" }
+            }
+        }),
+        serde_json::json!({
+            "type": "step/start",
+            "seq": 2,
+            "time": 1_796_119_202_000_i64,
+            "data": { "turn": 1, "step": 1 }
+        }),
+        serde_json::json!({
+            "type": "assistant/message",
+            "seq": 3,
+            "time": 1_796_119_202_000_i64,
+            "surfaceOp": "append",
+            "data": {
+                "turn": 1,
+                "step": 1,
+                "message": {
+                    "id": "a1",
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "harness ready" }],
+                    "source": {
+                        "kind": "model",
+                        "provider": "deepseek-official",
+                        "model": "deepseek-flash"
+                    }
+                },
+                "stream": []
+            }
+        }),
+        serde_json::json!({
+            "type": "step/end",
+            "seq": 4,
+            "time": 1_796_119_203_000_i64,
+            "data": { "turn": 1, "step": 1 }
+        }),
+        serde_json::json!({
+            "type": "turn/end",
+            "seq": 5,
+            "time": 1_796_119_203_000_i64,
+            "data": { "turn": 1, "reason": { "kind": "completed" } }
+        }),
+    ];
+    agent_loader::formats::dsh::write_new_records(&dsh_file, &header, &events).unwrap();
+
+    let listed = run_with_env(
+        home.path(),
+        &["sessions", "list", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(listed.status.success());
+    let listed_out = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed_out.contains("dsh") && listed_out.contains("dsh-cli-1"), "{listed_out}");
+
+    let searched = run_with_env(
+        home.path(),
+        &["sessions", "search", "harness ready"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(searched.status.success());
+    let searched_out = String::from_utf8_lossy(&searched.stdout);
+    assert!(searched_out.contains("dsh-cli-1"), "{searched_out}");
+
+    // `open --print-command` prints `dsh web --host <lan-ip>` without mutating or creating a duplicate.
+    let opened = run_with_env(
+        home.path(),
+        &["sessions", "open", "dsh-cli-1", "dsh", "--print-command"],
+        &[
+            ("PATH", path.as_os_str()),
+            ("AL_DSH_WEB_HOST", OsStr::new("192.168.1.31")),
+        ],
+    );
+    assert!(
+        opened.status.success(),
+        "open failed: {}",
+        String::from_utf8_lossy(&opened.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&opened.stdout).trim(),
+        "'dsh' 'web' '--host' '192.168.1.31'"
+    );
+
+    // `fork --print-command` creates a fresh cloned DSH session file and prints `dsh web --host <lan-ip>`.
+    let forked = run_with_env(
+        home.path(),
+        &["sessions", "fork", "dsh-cli-1", "dsh", "--print-command"],
+        &[
+            ("PATH", path.as_os_str()),
+            ("AL_DSH_WEB_HOST", OsStr::new("192.168.1.31")),
+        ],
+    );
+    assert!(
+        forked.status.success(),
+        "fork failed: {}",
+        String::from_utf8_lossy(&forked.stderr)
+    );
+    let forked_stdout = String::from_utf8_lossy(&forked.stdout);
+    let forked_lines: Vec<&str> = forked_stdout.lines().collect();
+    assert_eq!(forked_lines.len(), 2, "{forked_stdout}");
+    assert!(Path::new(forked_lines[0]).is_file(), "forked file must exist");
+    assert_ne!(Path::new(forked_lines[0]), dsh_file);
+    assert_eq!(forked_lines[1], "'dsh' 'web' '--host' '192.168.1.31'");
+
+    // `convert dsh claude` converts cleanly to a Claude JSONL export.
+    let claude_out = home.path().join("converted-claude.jsonl");
+    let converted = run_with_env(
+        home.path(),
+        &[
+            "sessions",
+            "convert",
+            "dsh",
+            "claude",
+            "dsh-cli-1",
+            claude_out.to_str().unwrap(),
+        ],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(
+        converted.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&converted.stderr)
+    );
+    assert!(claude_out.is_file());
+
+    // `al new --executor dshlo --print-command` plans `dsh web`.
+    let planned_new = run_with_env(
+        home.path(),
+        &[
+            "new",
+            "dsh-demo",
+            "build parser",
+            "--executor",
+            "dshlo",
+            "--print-command",
+        ],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(
+        planned_new.status.success(),
+        "al new failed: {}",
+        String::from_utf8_lossy(&planned_new.stderr)
+    );
+    let new_out = String::from_utf8_lossy(&planned_new.stdout);
+    assert!(new_out.contains("dsh web"), "{new_out}");
+}

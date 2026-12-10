@@ -79,6 +79,10 @@ pub enum LauncherKind {
     Agent,
     Antigravity,
     OpenCode,
+    OpenCodeWeb,
+    Dsh,
+    DshTui,
+    DshWeb,
 }
 
 impl LauncherKind {
@@ -94,13 +98,28 @@ impl LauncherKind {
             Self::Agent => "agentlo",
             Self::Antigravity => "agyo",
             Self::OpenCode => "oclo",
+            Self::OpenCodeWeb => "ocwo",
+            Self::Dsh => "dshlo",
+            Self::DshTui => "dshto",
+            Self::DshWeb => "dshwo",
         }
     }
 
     const fn argument_error_code(self) -> i32 {
         match self {
             Self::Grok | Self::Claude => 2,
-            Self::Omp | Self::Pi | Self::Rpi | Self::Droid | Self::Codex | Self::Agent | Self::Antigravity | Self::OpenCode => 1,
+            Self::Omp
+            | Self::Pi
+            | Self::Rpi
+            | Self::Droid
+            | Self::Codex
+            | Self::Agent
+            | Self::Antigravity
+            | Self::OpenCode
+            | Self::OpenCodeWeb
+            | Self::Dsh
+            | Self::DshTui
+            | Self::DshWeb => 1,
         }
     }
 
@@ -305,6 +324,7 @@ pub fn native_resume(
             opencode_database_env(&mut spec, session_path);
             spec
         }
+        TargetTool::Dsh => dsh_web_command(&[]),
     }
 }
 
@@ -349,6 +369,7 @@ pub fn native_fork(
             opencode_database_env(&mut spec, session_path);
             spec
         }
+        TargetTool::Dsh => dsh_web_command(&[]),
     }
 }
 
@@ -365,6 +386,7 @@ pub fn resolve_tool_executable(target: TargetTool, home: &Path) -> Result<OsStri
         TargetTool::Agent => OsString::from("agent"),
         TargetTool::Antigravity => OsString::from("agy"),
         TargetTool::OpenCode => OsString::from("opencode"),
+        TargetTool::Dsh => OsString::from("dsh"),
     };
     resolve_executable(&program)
         .map(PathBuf::into_os_string)
@@ -750,6 +772,10 @@ fn build_local(
         LauncherKind::Agent => build_agent(args),
         LauncherKind::Antigravity => build_antigravity(args, home, cwd),
         LauncherKind::OpenCode => build_opencode(args),
+        LauncherKind::OpenCodeWeb => build_opencode_web(args),
+        LauncherKind::Dsh => build_dsh_web(LauncherKind::Dsh, args, home, cwd),
+        LauncherKind::DshTui => build_dsh_tui(args, home, cwd),
+        LauncherKind::DshWeb => build_dsh_web(LauncherKind::DshWeb, args, home, cwd),
     }
     .map(|mut plan| {
         if let LaunchPlan::Command(command) = &mut plan {
@@ -1222,6 +1248,257 @@ fn build_opencode(args: &[OsString]) -> Result<LaunchPlan> {
         command("opencode", args.iter().cloned())
     };
     Ok(LaunchPlan::Command(command))
+}
+
+/// Environment variable that overrides the concrete bind IPv4/IPv6 address
+/// used by `al dshwo` / `al dshlo` when launching `dsh web` for LAN access.
+pub const DSH_WEB_HOST_ENV: &str = "AL_DSH_WEB_HOST";
+
+/// Resolve the concrete non-loopback local IPv4 address for `dsh web --host`.
+///
+/// `dsh web` rejects wildcard bind addresses (`0.0.0.0`, `::`) at startup, so
+/// LAN exposure requires a concrete local interface IP. Honors
+/// `AL_DSH_WEB_HOST` when set and non-blank; otherwise asks the OS routing
+/// table via an unconnected UDP socket `connect()` (no packets are sent).
+pub(crate) fn local_lan_ipv4() -> Option<String> {
+    if let Some(explicit) = env::var_os(DSH_WEB_HOST_ENV) {
+        if let Some(value) = explicit.to_str().map(str::trim).filter(|v| !v.is_empty()) {
+            return Some(value.to_owned());
+        }
+    }
+    detect_local_lan_ipv4()
+}
+
+fn detect_local_lan_ipv4() -> Option<String> {
+    use std::net::{IpAddr, UdpSocket};
+
+    for probe in [
+        "1.1.1.1:80",
+        "8.8.8.8:80",
+        "10.255.255.255:1",
+        "192.168.0.1:1",
+    ] {
+        let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+            return None;
+        };
+        if socket.connect(probe).is_ok() {
+            if let Ok(addr) = socket.local_addr() {
+                if let IpAddr::V4(ip) = addr.ip() {
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        return Some(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn has_flag(args: &[OsString], name: &str) -> bool {
+    let prefix = format!("{name}=");
+    args.iter().any(|arg| {
+        arg == name
+            || arg
+                .to_str()
+                .is_some_and(|text| text.starts_with(&prefix))
+    })
+}
+
+/// Build the raw, native argv for OpenCode's Web UI (`opencode web`).
+///
+/// Defaults to `--hostname 0.0.0.0` for LAN access unless the caller already
+/// supplied `--hostname` / `--hostname=` or `--mdns`.
+fn build_opencode_web(args: &[OsString]) -> Result<LaunchPlan> {
+    let rest = if args.first().is_some_and(|arg| arg == "web") {
+        &args[1..]
+    } else {
+        args
+    };
+    let mut prefix = vec![os("web")];
+    if !has_flag(rest, "--hostname") && !has_flag(rest, "--mdns") {
+        prefix.push(os("--hostname"));
+        prefix.push(os("0.0.0.0"));
+    }
+    Ok(LaunchPlan::Command(command_with_tail(
+        "opencode", prefix, rest,
+    )))
+}
+
+const DSH_PASSTHROUGH_PROFILES: &[&str] = &[
+    "headless",
+    "acp",
+    "sdk",
+    "sdk-minimal",
+    "plugin",
+];
+
+fn is_dsh_passthrough_head(arg: &OsStr) -> bool {
+    let Some(text) = arg.to_str() else {
+        return false;
+    };
+    DSH_PASSTHROUGH_PROFILES.contains(&text)
+        || matches!(
+            text,
+            "--profile"
+                | "-V"
+                | "--version"
+                | "--dump-config"
+                | "--dump-default-config"
+                | "--dump-config-schema"
+        )
+        || text.starts_with("--profile=")
+}
+
+fn dsh_web_command(tail: &[OsString]) -> CommandSpec {
+    let mut prefix = vec![os("web")];
+    if !has_flag(tail, "--host") {
+        if let Some(host) = local_lan_ipv4() {
+            prefix.push(os("--host"));
+            prefix.push(os(&host));
+        }
+    }
+    command_with_tail("dsh", prefix, tail)
+}
+
+/// Build the raw, native argv for DeepSeek Harness Web UI (`dsh web`).
+///
+/// Automatically binds `--host <LAN IP>` (from `AL_DSH_WEB_HOST` or OS route
+/// detection) unless `--host` is already provided, because `dsh web` rejects
+/// wildcard `0.0.0.0` binds. Explicit non-web profiles/subcommands
+/// (`headless`, `acp`, `sdk`, `sdk-minimal`, `plugin`, `--profile`,
+/// `--version`, `--dump-config*`) pass through verbatim to `dsh`.
+///
+/// Because `dsh web` has no native `--fork` flag, `--fork [ID]` and
+/// `--session ID --fork` clone the selected DSH session into a fresh V4 session
+/// log under `~/.dsh/sessions`, then boot `dsh web`.
+fn build_dsh_web(
+    kind: LauncherKind,
+    args: &[OsString],
+    home: &Path,
+    cwd: &Path,
+) -> Result<LaunchPlan> {
+    let command = if args.is_empty() {
+        dsh_web_command(&[])
+    } else if args[0] == "web" {
+        dsh_web_command(&args[1..])
+    } else if args[0] == "--session" {
+        let id = required_selector(kind, args, "--session")?;
+        let remaining = &args[2..];
+        if remaining
+            .first()
+            .is_some_and(|arg| arg == "--fork" || arg == "fork")
+        {
+            fork_dsh(home, Some(id.as_os_str()), cwd)?;
+            dsh_web_command(&remaining[1..])
+        } else {
+            dsh_web_command(remaining)
+        }
+    } else if args[0] == "--fork" || args[0] == "fork" {
+        let (selector, tail) = optional_selector(args, 1);
+        fork_dsh(home, selector.map(OsString::as_os_str), cwd)?;
+        dsh_web_command(tail)
+    } else if is_dsh_passthrough_head(&args[0]) {
+        command("dsh", args.iter().cloned())
+    } else {
+        dsh_web_command(args)
+    };
+    Ok(LaunchPlan::Command(command))
+}
+
+/// Build the raw, native argv for DeepSeek Harness TUI (`dsh --profile tui`).
+///
+/// Bare `dshto` tries `dsh --profile tui --continue` and falls back to a fresh
+/// `dsh --profile tui` when no previous session exists. `--session ID` /
+/// `--resume ID` maps to `--resume ID`, and `--fork [ID]` clones a native DSH
+/// session and resumes the fresh copy in the TUI.
+fn build_dsh_tui(args: &[OsString], home: &Path, cwd: &Path) -> Result<LaunchPlan> {
+    let base = [os("--profile"), os("tui")];
+    if args.is_empty() {
+        let primary = command_with_tail("dsh", base.clone(), &[os("--continue")]);
+        let fallback = command("dsh", base);
+        return Ok(LaunchPlan::Fallback { primary, fallback });
+    }
+    let command = if args[0] == "--session" || args[0] == "--resume" {
+        let option = if args[0] == "--session" {
+            "--session"
+        } else {
+            "--resume"
+        };
+        let id = required_selector(LauncherKind::DshTui, args, option)?;
+        let remaining = &args[2..];
+        if remaining
+            .first()
+            .is_some_and(|arg| arg == "--fork" || arg == "fork")
+        {
+            let new_id = fork_dsh(home, Some(id.as_os_str()), cwd)?;
+            let mut prefix = base.to_vec();
+            prefix.extend([os("--resume"), os(&new_id)]);
+            command_with_tail("dsh", prefix, &remaining[1..])
+        } else {
+            let mut prefix = base.to_vec();
+            prefix.extend([os("--resume"), id.clone()]);
+            command_with_tail("dsh", prefix, remaining)
+        }
+    } else if args[0] == "--fork" || args[0] == "fork" {
+        let (selector, tail) = optional_selector(args, 1);
+        let new_id = fork_dsh(home, selector.map(OsString::as_os_str), cwd)?;
+        let mut prefix = base.to_vec();
+        prefix.extend([os("--resume"), os(&new_id)]);
+        command_with_tail("dsh", prefix, tail)
+    } else {
+        command_with_tail("dsh", base, args)
+    };
+    Ok(LaunchPlan::Command(command))
+}
+
+fn fork_dsh(home: &Path, selector: Option<&OsStr>, cwd: &Path) -> Result<String> {
+    let catalog = crate::sessions::Catalog::new(home);
+    let root = catalog.root_for_tool(crate::domain::SourceTool::Dsh).path;
+    let session = match selector {
+        Some(selector) => catalog
+            .resolve_for_tool(crate::domain::SourceTool::Dsh, selector)
+            .map_err(|error| LauncherError::Failed {
+                launcher: LauncherKind::Dsh.as_str(),
+                message: format!("cannot resolve DSH session: {error}"),
+                code: 1,
+            })?,
+        None => {
+            let rows = catalog.scan(&[crate::domain::SourceTool::Dsh]);
+            let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            let selected = rows
+                .iter()
+                .find(|row| {
+                    !row.cwd.as_os_str().is_empty()
+                        && (row.cwd == cwd
+                            || fs::canonicalize(&row.cwd).ok().as_deref()
+                                == Some(canonical_cwd.as_path()))
+                })
+                .or_else(|| rows.first())
+                .ok_or_else(|| LauncherError::NoSession {
+                    launcher: LauncherKind::Dsh.as_str(),
+                    root,
+                    code: 1,
+                })?;
+            catalog
+                .parse(crate::domain::SourceTool::Dsh, &selected.path)
+                .map_err(|error| LauncherError::Failed {
+                    launcher: LauncherKind::Dsh.as_str(),
+                    message: format!(
+                        "cannot read DSH session {}: {error}",
+                        selected.path.display()
+                    ),
+                    code: 1,
+                })?
+        }
+    };
+    let emitted = crate::emit::emit_default(&session, TargetTool::Dsh, home).map_err(|error| {
+        LauncherError::Failed {
+            launcher: LauncherKind::Dsh.as_str(),
+            message: format!("cannot emit the DSH session fork: {error}"),
+            code: 1,
+        }
+    })?;
+    Ok(emitted.session_id)
 }
 
 /// Pin `OPENCODE_DB` to the physical store of a native virtual ref
@@ -3965,7 +4242,8 @@ mod tests {
                     | TargetTool::Claude
                     | TargetTool::Grok
                     | TargetTool::Agent
-                    | TargetTool::OpenCode => home.join("bin").join(target.as_str()).into_os_string(),
+                    | TargetTool::OpenCode
+                    | TargetTool::Dsh => home.join("bin").join(target.as_str()).into_os_string(),
                     TargetTool::Antigravity => home.join("bin").join("agy").into_os_string(),
                     TargetTool::Rpi => home.join(".rpi/bin/rpi").into_os_string(),
                 };
@@ -3984,7 +4262,9 @@ mod tests {
         let home = temp.path();
         let bin = home.join("bin");
         fs::create_dir(&bin).unwrap();
-        for program in ["pi", "omp", "droid", "codex", "claude", "grok", "agent", "agy", "opencode"] {
+        for program in [
+            "pi", "omp", "droid", "codex", "claude", "grok", "agent", "agy", "opencode", "dsh",
+        ] {
             let executable = bin.join(program);
             fs::write(&executable, b"#!/bin/sh\n").unwrap();
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
@@ -4055,5 +4335,246 @@ mod tests {
             "missing executable child failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn ocwo_defaults_to_all_interfaces_and_respects_explicit_hostname() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        let cwd = temp.path();
+
+        assert_eq!(
+            build_launcher(LauncherKind::OpenCodeWeb, &[], home, cwd).unwrap(),
+            LaunchPlan::Command(command(
+                "opencode",
+                [os("web"), os("--hostname"), os("0.0.0.0")],
+            ))
+        );
+        assert_eq!(
+            build_launcher(
+                LauncherKind::OpenCodeWeb,
+                &[os("--port"), os("4096")],
+                home,
+                cwd,
+            )
+            .unwrap(),
+            LaunchPlan::Command(command(
+                "opencode",
+                [
+                    os("web"),
+                    os("--hostname"),
+                    os("0.0.0.0"),
+                    os("--port"),
+                    os("4096"),
+                ],
+            ))
+        );
+        assert_eq!(
+            build_launcher(
+                LauncherKind::OpenCodeWeb,
+                &[os("web"), os("--hostname"), os("127.0.0.1")],
+                home,
+                cwd,
+            )
+            .unwrap(),
+            LaunchPlan::Command(command(
+                "opencode",
+                [os("web"), os("--hostname"), os("127.0.0.1")],
+            ))
+        );
+    }
+
+    #[test]
+    fn dshto_uses_tui_profile_with_continue_fallback_and_resume_fork() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        let cwd = temp.path();
+
+        assert_eq!(
+            build_launcher(LauncherKind::DshTui, &[], home, cwd).unwrap(),
+            LaunchPlan::Fallback {
+                primary: command("dsh", [os("--profile"), os("tui"), os("--continue")]),
+                fallback: command("dsh", [os("--profile"), os("tui")]),
+            }
+        );
+        assert_eq!(
+            build_launcher(
+                LauncherKind::DshTui,
+                &[os("--session"), os("sess-1")],
+                home,
+                cwd,
+            )
+            .unwrap(),
+            LaunchPlan::Command(command(
+                "dsh",
+                [os("--profile"), os("tui"), os("--resume"), os("sess-1")],
+            ))
+        );
+        assert_eq!(
+            build_launcher(
+                LauncherKind::DshTui,
+                &[os("--agent-preset"), os("standard")],
+                home,
+                cwd,
+            )
+            .unwrap(),
+            LaunchPlan::Command(command(
+                "dsh",
+                [
+                    os("--profile"),
+                    os("tui"),
+                    os("--agent-preset"),
+                    os("standard"),
+                ],
+            ))
+        );
+    }
+
+    #[test]
+    fn dshwo_and_dshlo_default_to_lan_web_and_forward_profiles() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        let cwd = temp.path();
+        let lan = local_lan_ipv4();
+        let mut expected_base = vec![os("web")];
+        if let Some(ref ip) = lan {
+            expected_base.push(os("--host"));
+            expected_base.push(os(ip));
+        }
+
+        for kind in [LauncherKind::DshWeb, LauncherKind::Dsh] {
+            assert_eq!(
+                build_launcher(kind, &[], home, cwd).unwrap(),
+                LaunchPlan::Command(command("dsh", expected_base.clone()))
+            );
+            let mut with_port = expected_base.clone();
+            with_port.extend([os("--port"), os("8080"), os("--no-open")]);
+            assert_eq!(
+                build_launcher(
+                    kind,
+                    &[os("--port"), os("8080"), os("--no-open")],
+                    home,
+                    cwd,
+                )
+                .unwrap(),
+                LaunchPlan::Command(command("dsh", with_port))
+            );
+            // Explicit `-- --host <ip>` skips auto-detected `--host`.
+            assert_eq!(
+                build_launcher(
+                    kind,
+                    &[os("--"), os("--host"), os("10.0.0.7"), os("--port"), os("3090")],
+                    home,
+                    cwd,
+                )
+                .unwrap(),
+                LaunchPlan::Command(command(
+                    "dsh",
+                    [os("web"), os("--host"), os("10.0.0.7"), os("--port"), os("3090")],
+                ))
+            );
+        }
+
+        assert_eq!(
+            build_launcher(
+                LauncherKind::Dsh,
+                &[os("headless"), os("run the tests")],
+                home,
+                cwd,
+            )
+            .unwrap(),
+            LaunchPlan::Command(command("dsh", [os("headless"), os("run the tests")]))
+        );
+        assert_eq!(
+            build_launcher(
+                LauncherKind::Dsh,
+                &[os("--profile"), os("tui"), os("--resume"), os("s1")],
+                home,
+                cwd,
+            )
+            .unwrap(),
+            LaunchPlan::Command(command(
+                "dsh",
+                [os("--profile"), os("tui"), os("--resume"), os("s1")],
+            ))
+        );
+        assert_eq!(
+            build_launcher(LauncherKind::Dsh, &[os("--version")], home, cwd).unwrap(),
+            LaunchPlan::Command(command("dsh", [os("--version")]))
+        );
+        let expected_web = dsh_web_command(&[]);
+        assert_eq!(
+            native_resume(TargetTool::Dsh, Path::new("/tmp/s.jsonl.zstd"), "s1", home),
+            expected_web
+        );
+        assert_eq!(
+            native_fork(TargetTool::Dsh, Path::new("/tmp/s.jsonl.zstd"), "s1", home),
+            expected_web
+        );
+    }
+
+    #[test]
+    fn dshwo_and_dshto_fork_clone_session() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        let project = home.join("workspace/demo");
+        fs::create_dir_all(&project).unwrap();
+
+        let source = crate::domain::Session {
+            tool: crate::domain::SourceTool::Dsh,
+            session_id: "dsh-orig".to_owned(),
+            cwd: project.clone(),
+            start_timestamp: Some("2026-12-01T10:00:00.000Z".to_owned()),
+            summary: "hello dsh".to_owned(),
+            messages: vec![
+                crate::domain::Message::plain(crate::domain::Role::User, "hello dsh", None),
+                crate::domain::Message::plain(crate::domain::Role::Assistant, "hi there", None),
+            ],
+            path: PathBuf::new(),
+            modified_epoch: None,
+            hints: crate::domain::SessionHints::default(),
+        };
+        let original = crate::emit::emit(
+            &source,
+            TargetTool::Dsh,
+            &crate::emit::EmitContext::new(home).with_session_id("dsh-orig"),
+        )
+        .unwrap();
+
+        let plan = build_launcher(
+            LauncherKind::DshWeb,
+            &[os("--fork"), os("--no-open")],
+            home,
+            &project,
+        )
+        .unwrap();
+        let mut expected_args = vec![os("web")];
+        if let Some(ip) = local_lan_ipv4() {
+            expected_args.push(os("--host"));
+            expected_args.push(os(&ip));
+        }
+        expected_args.push(os("--no-open"));
+        assert_eq!(plan, LaunchPlan::Command(command("dsh", expected_args)));
+
+        let tui_plan = build_launcher(
+            LauncherKind::DshTui,
+            &[os("--fork"), os("dsh-orig")],
+            home,
+            &project,
+        )
+        .unwrap();
+        match tui_plan {
+            LaunchPlan::Command(spec) => {
+                assert_eq!(spec.program, os("dsh"));
+                assert_eq!(&spec.args[..3], &[os("--profile"), os("tui"), os("--resume")]);
+                assert_ne!(spec.args[3], os("dsh-orig"));
+            }
+            other => panic!("expected command plan, got {other:?}"),
+        }
+
+        let catalog = crate::sessions::Catalog::new(home);
+        let discovered = catalog.discover(crate::domain::SourceTool::Dsh);
+        assert_eq!(discovered.len(), 3, "two forks must create two fresh DSH sessions");
+        assert!(discovered.contains(&original.path));
     }
 }

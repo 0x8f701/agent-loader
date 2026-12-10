@@ -59,9 +59,13 @@ pub fn parse_launcher_tool(value: &str) -> Result<LauncherKind, String> {
         "cclo" | "claude" => Ok(LauncherKind::Claude),
         "agentlo" | "agent" => Ok(LauncherKind::Agent),
         "agyo" | "agy" | "antigravity" => Ok(LauncherKind::Antigravity),
-        "oclo" | "opencode" => Ok(LauncherKind::OpenCode),
+        "oclo" | "octo" | "opencode" => Ok(LauncherKind::OpenCode),
+        "ocwo" | "opencode-web" => Ok(LauncherKind::OpenCodeWeb),
+        "dshlo" | "dsh" | "deepseek-harness" => Ok(LauncherKind::Dsh),
+        "dshto" | "dsh-tui" => Ok(LauncherKind::DshTui),
+        "dshwo" | "dsh-web" => Ok(LauncherKind::DshWeb),
         _ => Err(format!(
-            "unsupported tool {value:?}; expected omlo, pilo, rpilo, grolo, dolo, colo, cclo, agentlo, agyo, or oclo"
+            "unsupported tool {value:?}; expected omlo, pilo, rpilo, grolo, dolo, colo, cclo, agentlo, agyo, oclo, ocwo, dshlo, dshto, or dshwo"
         )),
     }
 }
@@ -736,6 +740,25 @@ pub(crate) fn launch_argv(tool: Option<LauncherKind>) -> Vec<OsString> {
             OsString::from("--dangerously-skip-permissions"),
         ],
         Some(LauncherKind::OpenCode) => vec![OsString::from("opencode")],
+        Some(LauncherKind::OpenCodeWeb) => vec![
+            OsString::from("opencode"),
+            OsString::from("web"),
+            OsString::from("--hostname"),
+            OsString::from("0.0.0.0"),
+        ],
+        Some(LauncherKind::DshTui) => vec![
+            OsString::from("dsh"),
+            OsString::from("--profile"),
+            OsString::from("tui"),
+        ],
+        Some(LauncherKind::Dsh | LauncherKind::DshWeb) => {
+            let mut argv = vec![OsString::from("dsh"), OsString::from("web")];
+            if let Some(host) = crate::launcher::local_lan_ipv4() {
+                argv.push(OsString::from("--host"));
+                argv.push(OsString::from(host));
+            }
+            argv
+        }
     }
 }
 
@@ -814,7 +837,14 @@ fn goal_recipe(tool: LauncherKind) -> Option<GoalRecipe> {
             Some(GoalRecipe::Inline)
         }
         LauncherKind::Pi | LauncherKind::Rpi | LauncherKind::Omp => Some(GoalRecipe::PromptThen),
-        LauncherKind::Droid | LauncherKind::Codex | LauncherKind::Agent | LauncherKind::OpenCode => None,
+        LauncherKind::Droid
+        | LauncherKind::Codex
+        | LauncherKind::Agent
+        | LauncherKind::OpenCode
+        | LauncherKind::OpenCodeWeb
+        | LauncherKind::Dsh
+        | LauncherKind::DshTui
+        | LauncherKind::DshWeb => None,
     }
 }
 

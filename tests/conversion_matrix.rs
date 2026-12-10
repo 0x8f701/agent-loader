@@ -224,7 +224,7 @@ fn convertible_targets() -> Vec<TargetTool> {
         TargetTool::ALL.len() - 1,
         "exactly one target (Agent) is excluded from conversion"
     );
-    assert_eq!(targets.len(), 9, "expected 9 non-Agent conversion targets");
+    assert_eq!(targets.len(), 10, "expected 10 non-Agent conversion targets");
     assert!(
         targets.contains(&TargetTool::Antigravity),
         "Antigravity must be a conversion target"
@@ -232,6 +232,10 @@ fn convertible_targets() -> Vec<TargetTool> {
     assert!(
         targets.contains(&TargetTool::OpenCode),
         "OpenCode must be a conversion target"
+    );
+    assert!(
+        targets.contains(&TargetTool::Dsh),
+        "DSH must be a conversion target"
     );
     targets
 }
@@ -246,7 +250,7 @@ fn every_target_keeps_text_thinking_and_tools() {
     let catalog = Catalog::new(home);
 
     let targets = convertible_targets();
-    assert_eq!(targets.len(), 9);
+    assert_eq!(targets.len(), 10);
     for target in targets {
         let mut context = emit_context(home).with_session_id(format!(
             "00000000-0000-4000-8000-0000000000{:02}",
@@ -508,6 +512,7 @@ fn native_sources_convert_to_every_target() {
     let agent = write_agent_store(home);
     let antigravity = write_antigravity_fixture(home);
     let opencode = write_opencode_export_fixture(home);
+    let dsh = write_dsh_fixture(home);
 
     let sources = [
         (SourceTool::Pi, pi),
@@ -520,6 +525,7 @@ fn native_sources_convert_to_every_target() {
         (SourceTool::Agent, agent),
         (SourceTool::Antigravity, antigravity),
         (SourceTool::OpenCode, opencode),
+        (SourceTool::Dsh, dsh),
     ];
     assert_eq!(
         sources.len(),
@@ -556,7 +562,7 @@ fn native_sources_convert_to_every_target() {
                 has_thinking(&parsed, "I should read it"),
                 "{source}->{target} dropped thinking"
             );
-            if represents_user_image(target) {
+            if source != SourceTool::Dsh && represents_user_image(target) {
                 assert!(
                     has_image(&parsed, source_user_image(source)),
                     "{source}->{target} dropped user image"
@@ -590,6 +596,7 @@ fn native_sources_convert_to_every_target() {
                     TargetTool::Omp | TargetTool::Codex => Some("native-model"),
                     TargetTool::Grok => Some("grok-4.5"),
                     TargetTool::OpenCode => Some("unknown"),
+                    TargetTool::Dsh => Some(agent_loader::formats::dsh::DEFAULT_MODEL),
                     TargetTool::Droid | TargetTool::Antigravity => None,
                     _ => Some("converted-from-antigravity"),
                 };
@@ -606,6 +613,7 @@ fn native_sources_convert_to_every_target() {
                     | SourceTool::Omp
                     | SourceTool::Codex
                     | SourceTool::OpenCode
+                    | SourceTool::Dsh
             ) {
                 assert_eq!(
                     before.hints.provider.as_deref(),
@@ -621,6 +629,7 @@ fn native_sources_convert_to_every_target() {
                         | TargetTool::Omp
                         | TargetTool::Codex
                         | TargetTool::OpenCode
+                        | TargetTool::Dsh
                 )
             {
                 assert_eq!(
@@ -900,7 +909,7 @@ fn keeps_compaction_hint(target: TargetTool) -> bool {
 /// Antigravity user media. A future target that flattens images must be
 /// listed here as a loss instead of being asserted as preserved.
 fn represents_user_image(target: TargetTool) -> bool {
-    !matches!(target, TargetTool::Agent)
+    !matches!(target, TargetTool::Agent | TargetTool::Dsh)
 }
 
 /// Existing native fixtures use their historical image payloads; the new
@@ -1187,6 +1196,16 @@ fn write_opencode_export_fixture(home: &Path) -> std::path::PathBuf {
     opencode::write_export(&session, &path, &session.session_id)
         .expect("production OpenCode export writer");
     path
+}
+
+fn write_dsh_fixture(home: &Path) -> std::path::PathBuf {
+    let cwd = home.join("workspace/project");
+    fs::create_dir_all(&cwd).unwrap();
+    let session = rich_session(&cwd);
+    let context = emit_context(home).with_session_id("dsh-source-session");
+    let emitted = emit(&session, TargetTool::Dsh, &context)
+        .expect("production DSH V4 zstd writer");
+    emitted.path
 }
 
 fn json_contains(value: &serde_json::Value, needle: &str) -> bool {

@@ -171,7 +171,24 @@ fn dump_destination(session: &Session, to: &Path) -> Result<PathBuf> {
         .path
         .file_name()
         .with_context(|| format!("session path has no file name: {}", session.path.display()))?;
+    if session.tool == SourceTool::Dsh {
+        let session_dir = dsh_session_dir_name(session)?;
+        return Ok(to.join(session_dir).join(name));
+    }
     Ok(to.join(name))
+}
+
+fn dsh_session_dir_name(session: &Session) -> Result<String> {
+    if let Some(parent_name) = session
+        .path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+    {
+        return Ok(parent_name.to_owned());
+    }
+    crate::formats::dsh::encode_segment(&session.session_id)
 }
 
 fn grok_session_dir_name(session: &Session) -> Result<String> {
@@ -217,6 +234,10 @@ fn native_session_path(catalog: &Catalog, session: &Session, cwd: &Path) -> Resu
             .join(crate::emit::encode_grok_cwd(cwd_text))
             .join(grok_session_dir_name(session)?)
             .join("summary.json"),
+        SourceTool::Dsh => root
+            .join(crate::formats::dsh::project_dir_name(cwd_text)?)
+            .join(dsh_session_dir_name(session)?)
+            .join(name),
         SourceTool::OpenCode => {
             reject_opencode_move()?;
             unreachable!("OpenCode move rejected before a destination exists")
@@ -303,6 +324,11 @@ fn execute_move(plan: &PlannedMove, from: &Path, to: &Path) -> Result<()> {
     if !same_resolved(source, &plan.destination) {
         relocate_companions(&plan.session, &plan.destination)?;
         remove_source_session(&plan.session)?;
+        if plan.session.tool == SourceTool::Dsh {
+            if let Some(parent) = source.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+        }
     }
     Ok(())
 }
@@ -411,7 +437,8 @@ fn companion_pairs(session: &Session, destination: &Path) -> Vec<(PathBuf, PathB
         | SourceTool::Codex
         | SourceTool::Claude
         | SourceTool::Agent
-        | SourceTool::OpenCode => {}
+        | SourceTool::OpenCode
+        | SourceTool::Dsh => {}
     }
     pairs
         .into_iter()
@@ -446,6 +473,18 @@ fn relocate_companions(session: &Session, destination: &Path) -> Result<()> {
 fn write_rewritten(session: &Session, destination: &Path, from: &Path, to: &Path) -> Result<()> {
     if session.tool == SourceTool::Grok {
         write_rewritten_grok(session, destination, from, to)
+    } else if session.tool == SourceTool::Dsh {
+        crate::formats::dsh::rewrite_cwd(&session.path, destination, |current| {
+            let rewritten = if !current.is_empty() && cwd_is_under(Path::new(current), from) {
+                rewrite_cwd_path(Path::new(current), from, to)?
+            } else {
+                to.to_path_buf()
+            };
+            rewritten
+                .to_str()
+                .map(str::to_owned)
+                .with_context(|| format!("rewritten cwd is not valid UTF-8: {}", rewritten.display()))
+        })
     } else {
         write_rewritten_jsonl(session, destination, from, to)
     }
@@ -1443,4 +1482,59 @@ mod tests {
         assert!(!home.path().join("dump").exists());
     }
 
+    #[test]
+    fn move_rehomes_dsh_zstd_session_and_rewrites_header_cwd() {
+        let home = TempDir::new().unwrap();
+        let source_session = crate::domain::Session {
+            tool: SourceTool::Dsh,
+            session_id: "dsh-move-1".to_owned(),
+            cwd: PathBuf::from(FEAT_A),
+            start_timestamp: Some("2026-12-01T10:00:00.000Z".to_owned()),
+            summary: "relocate dsh".to_owned(),
+            messages: vec![
+                crate::domain::Message::plain(crate::domain::Role::User, "relocate dsh", None),
+                crate::domain::Message::plain(crate::domain::Role::Assistant, "done", None),
+            ],
+            path: PathBuf::new(),
+            modified_epoch: None,
+            hints: crate::domain::SessionHints::default(),
+        };
+        let emitted = crate::emit::emit(
+            &source_session,
+            crate::domain::TargetTool::Dsh,
+            &crate::emit::EmitContext::new(home.path()).with_session_id("dsh-move-1"),
+        )
+        .unwrap();
+        assert!(emitted.path.is_file());
+
+        let catalog = Catalog::new(home.path());
+        let moved = move_sessions(
+            &catalog,
+            &MoveOptions {
+                from: PathBuf::from(FEAT_A),
+                to: PathBuf::from(FEAT_B),
+                tools: vec![SourceTool::Dsh],
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(moved.len(), 1);
+        assert!(!emitted.path.exists(), "source DSH file should be removed");
+        assert!(moved[0].destination.is_file());
+        let expected_proj = crate::formats::dsh::project_dir_name(FEAT_B).unwrap();
+        assert!(
+            moved[0]
+                .destination
+                .to_string_lossy()
+                .contains(&expected_proj),
+            "expected destination under {expected_proj}, got {}",
+            moved[0].destination.display()
+        );
+
+        let reparsed = catalog.parse(SourceTool::Dsh, &moved[0].destination).unwrap();
+        assert_eq!(reparsed.session_id, "dsh-move-1");
+        assert_eq!(reparsed.cwd, PathBuf::from(FEAT_B));
+        assert_eq!(reparsed.summary, "relocate dsh");
+        assert_eq!(reparsed.messages.len(), 2);
+    }
 }

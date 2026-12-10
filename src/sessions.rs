@@ -17,7 +17,7 @@ use chrono::{Local, TimeZone};
 use walkdir::WalkDir;
 
 use crate::domain::{Session, SessionRow, SourceTool, is_canonical_uuid};
-use crate::formats::{agent, antigravity, claude, codex, droid, grok, omp, opencode, pi};
+use crate::formats::{agent, antigravity, claude, codex, droid, dsh, grok, omp, opencode, pi};
 use crate::fs::{is_agent_store, is_grok_summary, is_tree_top_level_session, path_under_root};
 
 pub const DEFAULT_RECENT_COUNT: usize = 5;
@@ -38,6 +38,8 @@ pub struct Catalog {
     /// `OPENCODE_DB` override: `Some(stores)` replaces root enumeration
     /// entirely; `Some([])` (for example `:memory:`) means no local store.
     opencode_stores: Option<Vec<PathBuf>>,
+    /// DeepSeek Harness (`dsh`) session root (`$DSH_HOME/sessions`, default `~/.dsh/sessions`).
+    dsh_root: PathBuf,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -77,13 +79,33 @@ impl Catalog {
     }
 
     pub fn from_env() -> Result<Self> {
-        Self::from_environment(
-            env::var_os("SESSIONS_HOME"),
+        let sessions_home = env::var_os("SESSIONS_HOME");
+        let mut catalog = Self::from_environment(
+            sessions_home.clone(),
             env::var_os("HOME"),
             user_home_fallback(),
             env::var_os("XDG_DATA_HOME"),
             env::var_os("OPENCODE_DB"),
-        )
+        )?;
+        if nonempty_os_path(sessions_home).is_none() {
+            catalog.apply_dsh_home(env::var_os("DSH_HOME"));
+        }
+        Ok(catalog)
+    }
+
+    fn apply_dsh_home(&mut self, dsh_home: Option<OsString>) {
+        let Some(value) = dsh_home else {
+            return;
+        };
+        if value
+            .to_str()
+            .is_some_and(|text| text.trim().is_empty())
+            || value.is_empty()
+        {
+            return;
+        }
+        let expanded = expand_tilde(Path::new(&value), &self.user_home);
+        self.dsh_root = make_absolute(expanded).join("sessions");
     }
 
     pub fn with_homes(sessions_home: impl Into<PathBuf>, user_home: impl Into<PathBuf>) -> Self {
@@ -95,6 +117,7 @@ impl Catalog {
             user_home,
             opencode_root: sessions_home.join(".local/share/opencode"),
             opencode_stores: None,
+            dsh_root: sessions_home.join(".dsh/sessions"),
         }
     }
 
@@ -167,9 +190,14 @@ impl Catalog {
 
     pub fn root_for_tool(&self, tool: SourceTool) -> SessionRoot {
         let (relative, pattern) = root_spec(tool);
+        let path = if tool == SourceTool::Dsh {
+            self.dsh_root.clone()
+        } else {
+            self.sessions_home.join(relative)
+        };
         SessionRoot {
             tool,
-            path: self.sessions_home.join(relative),
+            path,
             pattern,
         }
     }
@@ -219,6 +247,9 @@ impl Catalog {
                 continue;
             }
             paths.push(path.to_path_buf());
+        }
+        if tool == SourceTool::Dsh {
+            return dsh::select_highest_generations(paths);
         }
         paths.sort();
         paths
@@ -370,6 +401,7 @@ impl Catalog {
             SourceTool::Grok => is_grok_summary(path, &root),
             SourceTool::Agent => is_agent_store(path, &root),
             SourceTool::Antigravity => is_antigravity_conversation(path, &root),
+            SourceTool::Dsh => dsh::is_dsh_session_path(path, &root),
             SourceTool::Droid | SourceTool::Codex | SourceTool::Claude => true,
             SourceTool::OpenCode => unreachable!(),
         }
@@ -386,6 +418,7 @@ impl Catalog {
             SourceTool::Agent => agent::parse(path),
             SourceTool::Antigravity => antigravity::parse(path),
             SourceTool::OpenCode => opencode::parse(path),
+            SourceTool::Dsh => dsh::parse(path),
         }
         .with_context(|| format!("parsing {tool} session {}", path.display()))?;
         session.tool = tool;
@@ -885,6 +918,7 @@ fn root_spec(tool: SourceTool) -> (&'static Path, &'static str) {
         SourceTool::Agent => (Path::new(".cursor/chats"), "store.db"),
         SourceTool::Antigravity => (Path::new(".gemini/antigravity-cli/conversations"), "*.db"),
         SourceTool::OpenCode => (Path::new(".local/share/opencode"), "opencode*.db"),
+        SourceTool::Dsh => (Path::new(".dsh/sessions"), "session*.jsonl*"),
     }
 }
 
@@ -929,6 +963,9 @@ fn matches_pattern(tool: SourceTool, path: &Path) -> bool {
         SourceTool::Agent => file_name == OsStr::new("store.db"),
         SourceTool::Antigravity => path.extension() == Some(OsStr::new("db")),
         SourceTool::OpenCode => is_opencode_database_name(file_name),
+        SourceTool::Dsh => file_name
+            .to_str()
+            .is_some_and(|name| dsh::parse_canonical_log_filename(name).is_some()),
     }
 }
 
@@ -2827,5 +2864,116 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn dsh_discovery_selects_highest_generation_filters_children_and_ignores_segments() {
+        let (_home, catalog) = catalog();
+        let dsh_root = catalog.root_for_tool(SourceTool::Dsh).path;
+        let project = Path::new("/workspace/app");
+
+        let session_dir = dsh_root
+            .join(dsh::project_dir_name(project.to_str().unwrap()).unwrap())
+            .join("dsh-main");
+        fs::create_dir_all(&session_dir).unwrap();
+
+        // Older v3 plain generation + newer v4 zstd generation + lock file.
+        let v3_header = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": "dsh-main",
+            "createdAt": 1_796_000_000_000_i64,
+            "cwd": project.to_str().unwrap(),
+            "isSeeded": false,
+            "delegationDepth": 0
+        });
+        let v3_events = vec![serde_json::json!({
+            "type": "user/message",
+            "seq": 0,
+            "time": 1_796_000_001_000_i64,
+            "surfaceOp": "append",
+            "data": {
+                "id": "u0",
+                "role": "user",
+                "content": [{"type": "text", "text": "older generation"}],
+                "source": {"kind": "user"}
+            }
+        })];
+        dsh::write_new_records(&session_dir.join("session.v3.jsonl"), &v3_header, &v3_events)
+            .unwrap();
+
+        let v4_header = serde_json::json!({
+            "type": "session",
+            "version": 4,
+            "id": "dsh-main",
+            "createdAt": 1_796_000_000_000_i64,
+            "cwd": project.to_str().unwrap(),
+            "isSeeded": false,
+            "delegationDepth": 0
+        });
+        let v4_events = vec![serde_json::json!({
+            "type": "user/message",
+            "seq": 0,
+            "time": 1_796_000_005_000_i64,
+            "surfaceOp": "append",
+            "data": {
+                "id": "u1",
+                "role": "user",
+                "content": [{"type": "text", "text": "newest v4 generation"}],
+                "source": {"kind": "user"}
+            }
+        })];
+        let v4_path = session_dir.join(dsh::CURRENT_ZSTD_FILENAME);
+        dsh::write_new_records(&v4_path, &v4_header, &v4_events).unwrap();
+        fs::write(session_dir.join("session.lock"), b"").unwrap();
+
+        // Subagent child session should be hidden until include_children is set.
+        let child_dir = dsh_root
+            .join(dsh::project_dir_name(project.to_str().unwrap()).unwrap())
+            .join("dsh-child");
+        fs::create_dir_all(&child_dir).unwrap();
+        let child_header = serde_json::json!({
+            "type": "session",
+            "version": 4,
+            "id": "dsh-child",
+            "createdAt": 1_796_000_010_000_i64,
+            "cwd": project.to_str().unwrap(),
+            "parentSession": "dsh-main",
+            "isSeeded": false,
+            "origin": "subagent",
+            "delegationDepth": 1
+        });
+        dsh::write_new_records(
+            &child_dir.join(dsh::CURRENT_ZSTD_FILENAME),
+            &child_header,
+            &v4_events,
+        )
+        .unwrap();
+
+        // SQLite .segments directory must never be enumerated as JSONL sessions.
+        let segments_dir = dsh_root.join(".segments/ignored");
+        fs::create_dir_all(&segments_dir).unwrap();
+        fs::write(segments_dir.join("session.v4.jsonl.zstd"), b"not-a-jsonl").unwrap();
+
+        let discovered = catalog.discover(SourceTool::Dsh);
+        assert_eq!(discovered.len(), 2);
+        assert!(discovered.contains(&v4_path));
+
+        let default_rows = catalog.list(&ListOptions {
+            show_all: true,
+            tools: vec![SourceTool::Dsh],
+            ..ListOptions::default()
+        });
+        assert_eq!(default_rows.len(), 1);
+        assert_eq!(default_rows[0].session_id, "dsh-main");
+        assert_eq!(default_rows[0].summary, "newest v4 generation");
+
+        let with_children = catalog.list(&ListOptions {
+            show_all: true,
+            include_children: true,
+            tools: vec![SourceTool::Dsh],
+            ..ListOptions::default()
+        });
+        assert_eq!(with_children.len(), 2);
     }
 }

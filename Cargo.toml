@@ -1,6 +1,6 @@
 [package]
 name = "agent-loader"
-version = "0.12.2"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Session catalog and format adapters for AI coding assistants"
@@ -34,6 +34,7 @@ env_logger = { version = "0.10", default-features = false, optional = true }
 log = "0.4"
 uuid = { version = "1", features = ["serde", "v4"] }
 walkdir = "2"
+zstd = "0.13"
 
 [dev-dependencies]
 assert_cmd = "2"

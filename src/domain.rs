@@ -20,10 +20,11 @@ pub enum SourceTool {
     Agent,
     Antigravity,
     OpenCode,
+    Dsh,
 }
 
 impl SourceTool {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Pi,
         Self::Rpi,
         Self::Omp,
@@ -34,6 +35,7 @@ impl SourceTool {
         Self::Agent,
         Self::Antigravity,
         Self::OpenCode,
+        Self::Dsh,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -48,6 +50,7 @@ impl SourceTool {
             Self::Agent => "agent",
             Self::Antigravity => "antigravity",
             Self::OpenCode => "opencode",
+            Self::Dsh => "dsh",
         }
     }
 
@@ -78,6 +81,7 @@ impl FromStr for SourceTool {
             "agent" => Ok(Self::Agent),
             "antigravity" | "agy" => Ok(Self::Antigravity),
             "opencode" => Ok(Self::OpenCode),
+            "dsh" | "deepseek-harness" => Ok(Self::Dsh),
             _ => Err(ToolParseError(value.to_owned())),
         }
     }
@@ -96,10 +100,11 @@ pub enum TargetTool {
     Agent,
     Antigravity,
     OpenCode,
+    Dsh,
 }
 
 impl TargetTool {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Pi,
         Self::Omp,
         Self::Droid,
@@ -110,6 +115,7 @@ impl TargetTool {
         Self::Agent,
         Self::Antigravity,
         Self::OpenCode,
+        Self::Dsh,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -124,6 +130,7 @@ impl TargetTool {
             Self::Agent => "agent",
             Self::Antigravity => "antigravity",
             Self::OpenCode => "opencode",
+            Self::Dsh => "dsh",
         }
     }
 
@@ -139,6 +146,7 @@ impl TargetTool {
             Self::Rpi => Some(SourceTool::Rpi),
             Self::Antigravity => Some(SourceTool::Antigravity),
             Self::OpenCode => Some(SourceTool::OpenCode),
+            Self::Dsh => Some(SourceTool::Dsh),
         }
     }
 
@@ -172,6 +180,7 @@ impl FromStr for TargetTool {
             "agent" => Ok(Self::Agent),
             "antigravity" | "agy" => Ok(Self::Antigravity),
             "opencode" => Ok(Self::OpenCode),
+            "dsh" | "deepseek-harness" => Ok(Self::Dsh),
             _ => Err(ToolParseError(value.to_owned())),
         }
     }
@@ -543,6 +552,10 @@ mod tests {
             "agy".parse::<SourceTool>().expect("agy alias"),
             SourceTool::Antigravity
         );
+        assert_eq!(
+            "deepseek-harness".parse::<SourceTool>().expect("dsh alias"),
+            SourceTool::Dsh
+        );
         let error = "oc".parse::<SourceTool>().expect_err("ambiguous alias");
         assert_eq!(error.to_string(), "unsupported tool: oc");
         let error = "hyper".parse::<SourceTool>().expect_err("invalid tool");
@@ -558,6 +571,10 @@ mod tests {
         assert_eq!(
             "agy".parse::<TargetTool>().expect("agy alias"),
             TargetTool::Antigravity
+        );
+        assert_eq!(
+            "deepseek-harness".parse::<TargetTool>().expect("dsh alias"),
+            TargetTool::Dsh
         );
         let error = "oc".parse::<TargetTool>().expect_err("ambiguous alias");
         assert_eq!(error.to_string(), "unsupported tool: oc");
@@ -598,6 +615,16 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<TargetTool>(json!("opencode")).unwrap(),
             TargetTool::OpenCode
+        );
+        assert_eq!(serde_json::to_value(SourceTool::Dsh).unwrap(), json!("dsh"));
+        assert_eq!(serde_json::to_value(TargetTool::Dsh).unwrap(), json!("dsh"));
+        assert_eq!(
+            serde_json::from_value::<SourceTool>(json!("dsh")).unwrap(),
+            SourceTool::Dsh
+        );
+        assert_eq!(
+            serde_json::from_value::<TargetTool>(json!("dsh")).unwrap(),
+            TargetTool::Dsh
         );
     }
 
