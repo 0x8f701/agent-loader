@@ -222,10 +222,14 @@ mod platform {
     /// with or attach to an existing session.
     pub fn run_exact_unique_fallback(
         session: &str,
+        window: Option<&str>,
+        no_attach: bool,
         primary: &crate::launcher::CommandSpec,
         fallback: Option<&crate::launcher::CommandSpec>,
     ) -> Result<i32> {
-        let request = exact_request(session, primary, fallback)?;
+        let mut request = exact_request(session, primary, fallback)?;
+        request.window = window.map(os);
+        request.no_attach = no_attach;
         let environment = RunEnvironment {
             inside_tmux: inside_requested_tmux(&request),
             executable: tmux_child_executable()?,
@@ -234,6 +238,45 @@ mod platform {
             process_id: std::process::id(),
         };
         run_exact_unique_with(request, &environment, &mut SystemExecutor)
+    }
+
+    /// Launch or reuse a launcher tmux session without killing existing windows:
+    /// - Already inside `session`: run directly in place.
+    /// - Missing `session`: create detached with `-n <window>`, validate, and attach unless `no_attach`.
+    /// - Existing `session` with the target already running (and `!force_run`): select its window and attach.
+    /// - Existing `session` with an idle shell / dead pane: respawn that pane in place and rename its window.
+    /// - Existing `session` with only busy non-target windows (or `force_run`): open a new window in `session`.
+    pub fn run_exact_reuse_fallback(
+        session: &str,
+        window: Option<&str>,
+        no_attach: bool,
+        force_run: bool,
+        primary: &crate::launcher::CommandSpec,
+        fallback: Option<&crate::launcher::CommandSpec>,
+    ) -> Result<i32> {
+        let mut request = exact_request(session, primary, fallback)?;
+        request.window = window.map(os);
+        request.no_attach = no_attach;
+        let target_program = primary
+            .program
+            .to_str()
+            .and_then(|s| Path::new(s).file_name().and_then(OsStr::to_str))
+            .unwrap_or("")
+            .to_owned();
+        let environment = RunEnvironment {
+            inside_tmux: inside_requested_tmux(&request),
+            executable: tmux_child_executable()?,
+            shell: login_shell(),
+            startup_timeout: startup_timeout()?,
+            process_id: std::process::id(),
+        };
+        run_exact_reuse_with(
+            request,
+            &target_program,
+            force_run,
+            &environment,
+            &mut SystemExecutor,
+        )
     }
 
     /// One named window in a multi-window tmux session created by `al new`.
@@ -640,6 +683,335 @@ mod platform {
         )
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct SessionPane {
+        pane_id: OsString,
+        window_id: OsString,
+        window_index: u32,
+        window_name: String,
+        current_command: String,
+        dead: bool,
+    }
+
+    fn is_idle_shell_command(command: &str) -> bool {
+        let trimmed = command.trim().trim_start_matches('-');
+        let base = Path::new(trimmed)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or(trimmed);
+        matches!(
+            base,
+            "fish" | "bash" | "zsh" | "sh" | "dash" | "ksh" | "csh" | "tcsh" | "nu" | "elvish"
+        )
+    }
+
+    fn is_running_target_command(pane: &SessionPane, target_program: &str) -> bool {
+        if pane.dead {
+            return false;
+        }
+        let cmd = pane.current_command.trim();
+        if cmd.is_empty() || is_idle_shell_command(cmd) {
+            return false;
+        }
+        let base = Path::new(cmd)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or(cmd);
+        base == "al" || (!target_program.is_empty() && base == target_program)
+    }
+
+    fn parse_session_panes(stdout: &[u8]) -> Vec<SessionPane> {
+        let mut panes = Vec::new();
+        for line in String::from_utf8_lossy(stdout).lines() {
+            let mut parts = line.split('\t');
+            let (
+                Some(pane_id),
+                Some(window_id),
+                Some(window_index),
+                Some(window_name),
+                Some(current_command),
+                Some(dead),
+            ) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            )
+            else {
+                continue;
+            };
+            if pane_id.is_empty() || window_id.is_empty() {
+                continue;
+            }
+            panes.push(SessionPane {
+                pane_id: os(pane_id),
+                window_id: os(window_id),
+                window_index: window_index.parse::<u32>().unwrap_or(u32::MAX),
+                window_name: window_name.to_owned(),
+                current_command: current_command.to_owned(),
+                dead: dead.trim() == "1",
+            });
+        }
+        panes
+    }
+
+    fn attach_or_switch_session<E: Executor>(
+        request: &Request,
+        environment: &RunEnvironment,
+        executor: &mut E,
+    ) -> Result<i32> {
+        if request.no_attach {
+            return Ok(0);
+        }
+        let action = if environment.inside_tmux {
+            "switch-client"
+        } else {
+            "attach-session"
+        };
+        tmux_status(
+            request,
+            executor,
+            [os(action), os("-t"), exact_session_target(&request.session)],
+        )
+    }
+
+    fn run_exact_reuse_with<E: Executor>(
+        request: Request,
+        target_program: &str,
+        force_run: bool,
+        environment: &RunEnvironment,
+        executor: &mut E,
+    ) -> Result<i32> {
+        let current_session = if environment.inside_tmux {
+            let output = tmux_capture(
+                &request,
+                executor,
+                [os("display-message"), os("-p"), os("#S")],
+            )?;
+            if output.status != 0 {
+                return Ok(output.status);
+            }
+            Some(os_from_output_line(&output.stdout))
+        } else {
+            None
+        };
+
+        if current_session.as_ref() == Some(&request.session) {
+            return execute_direct(&request, &environment.shell, executor);
+        }
+
+        if !has_session(&request, executor, &request.session)? {
+            return run_with(&request, environment, executor);
+        }
+
+        let listed = tmux_capture(
+            &request,
+            executor,
+            [
+                os("list-panes"),
+                os("-s"),
+                os("-t"),
+                exact_session_target(&request.session),
+                os("-F"),
+                os("#{pane_id}\t#{window_id}\t#{window_index}\t#{window_name}\t#{pane_current_command}\t#{pane_dead}"),
+            ],
+        )?;
+        let panes = if listed.status == 0 {
+            parse_session_panes(&listed.stdout)
+        } else {
+            Vec::new()
+        };
+        let preferred_window = request
+            .window
+            .as_deref()
+            .and_then(OsStr::to_str)
+            .unwrap_or("");
+
+        // 1. Target agent is already running in this session: reuse it directly when `!force_run`.
+        let live_target = panes
+            .iter()
+            .filter(|pane| is_running_target_command(pane, target_program))
+            .min_by_key(|pane| {
+                let name_rank = if !preferred_window.is_empty()
+                    && pane.window_name == preferred_window
+                {
+                    0_u8
+                } else if pane.window_name == "al" {
+                    1_u8
+                } else {
+                    2_u8
+                };
+                (name_rank, pane.window_index)
+            });
+        if !force_run {
+            if let Some(pane) = live_target {
+                let _ = tmux_status(
+                    &request,
+                    executor,
+                    [os("select-window"), os("-t"), pane.window_id.clone()],
+                );
+                let _ = tmux_status(
+                    &request,
+                    executor,
+                    [os("select-pane"), os("-t"), pane.pane_id.clone()],
+                );
+                return attach_or_switch_session(&request, environment, executor);
+            }
+        }
+
+        let launch = ChildLaunch::create(
+            &environment.shell,
+            request.command_mode,
+            &request.command,
+            request.fallback.as_ref(),
+        )?;
+
+        // 2. When no target agent is running in this session, reuse an idle shell / dead pane
+        //    in place so we never leave the user staring at an empty shell prompt or kill other
+        //    windows. When `force_run` is set while an agent is already live (e.g. an explicit
+        //    `--session <id>`), do not hijack the user's extra shell window; open a new window.
+        let reusable_idle = if force_run && live_target.is_some() {
+            None
+        } else {
+            panes
+                .iter()
+                .filter(|pane| pane.dead || is_idle_shell_command(&pane.current_command))
+                .min_by_key(|pane| {
+                    let name_rank = if !preferred_window.is_empty()
+                        && pane.window_name == preferred_window
+                    {
+                        0_u8
+                    } else if pane.window_name == "al" {
+                        1_u8
+                    } else {
+                        2_u8
+                    };
+                    (name_rank, pane.window_index)
+                })
+        };
+
+        let (selected_window, selected_pane) = if let Some(pane) = reusable_idle {
+            let respawn_args = vec![
+                os("respawn-pane"),
+                os("-k"),
+                os("-t"),
+                pane.pane_id.clone(),
+                os("-c"),
+                request.cwd.as_os_str().to_owned(),
+                os("-e"),
+                os("TERM=tmux-256color"),
+                os("-e"),
+                os("COLORTERM=truecolor"),
+                environment.executable.as_os_str().to_owned(),
+                os("__tmux-child"),
+                os("--payload"),
+                launch.payload.as_os_str().to_owned(),
+                os("--ready"),
+                launch.ready.as_os_str().to_owned(),
+            ];
+            let status = tmux_status(&request, executor, respawn_args)?;
+            if status != 0 {
+                return Ok(status);
+            }
+            if let Some(window_name) = &request.window {
+                let _ = tmux_status(
+                    &request,
+                    executor,
+                    [
+                        os("rename-window"),
+                        os("-t"),
+                        pane.window_id.clone(),
+                        window_name.clone(),
+                    ],
+                );
+            }
+            match wait_for_startup(
+                &request,
+                executor,
+                &request.session,
+                &pane.pane_id,
+                &launch.ready,
+                environment.startup_timeout,
+                false,
+                &request.command,
+            )? {
+                StartupResult::Ready => (pane.window_id.clone(), pane.pane_id.clone()),
+                StartupResult::Failed(status) => return Ok(status),
+            }
+        } else {
+            // 3. Every existing window is busy (or force_run with no idle pane): add a new window
+            //    inside the existing session without disturbing any existing windows.
+            let mut new_window = vec![
+                os("new-window"),
+                os("-d"),
+                os("-P"),
+                os("-F"),
+                os("#{window_id}\t#{pane_id}"),
+                os("-t"),
+                exact_session_target(&request.session),
+            ];
+            if let Some(window_name) = &request.window {
+                new_window.extend([os("-n"), window_name.clone()]);
+            }
+            new_window.extend([
+                os("-c"),
+                request.cwd.as_os_str().to_owned(),
+                os("-e"),
+                os("TERM=tmux-256color"),
+                os("-e"),
+                os("COLORTERM=truecolor"),
+                environment.executable.as_os_str().to_owned(),
+                os("__tmux-child"),
+                os("--payload"),
+                launch.payload.as_os_str().to_owned(),
+                os("--ready"),
+                launch.ready.as_os_str().to_owned(),
+            ]);
+            let created = tmux_capture(&request, executor, new_window)?;
+            if created.status != 0 {
+                return Ok(created.status);
+            }
+            let line = String::from_utf8_lossy(&created.stdout);
+            let mut parts = line.trim().split('\t');
+            let win_id = parts.next().filter(|s| !s.is_empty()).map(os);
+            let pane_id = parts.next().filter(|s| !s.is_empty()).map(os);
+            let target_for_wait = pane_id
+                .clone()
+                .or_else(|| win_id.clone())
+                .unwrap_or_else(|| pane_target(&request.session));
+            match wait_for_startup(
+                &request,
+                executor,
+                &request.session,
+                &target_for_wait,
+                &launch.ready,
+                environment.startup_timeout,
+                false,
+                &request.command,
+            )? {
+                StartupResult::Ready => (
+                    win_id.unwrap_or_else(|| exact_session_target(&request.session)),
+                    target_for_wait,
+                ),
+                StartupResult::Failed(status) => return Ok(status),
+            }
+        };
+
+        let _ = tmux_status(
+            &request,
+            executor,
+            [os("select-window"), os("-t"), selected_window],
+        );
+        let _ = tmux_status(
+            &request,
+            executor,
+            [os("select-pane"), os("-t"), selected_pane],
+        );
+        attach_or_switch_session(&request, environment, executor)
+    }
+
     fn run_exact_unique_with<E: Executor>(
         mut request: Request,
         environment: &RunEnvironment,
@@ -925,7 +1297,11 @@ mod platform {
             let status = tmux_status(
                 request,
                 executor,
-                [os("switch-client"), os("-t"), request.session.clone()],
+                [
+                    os("switch-client"),
+                    os("-t"),
+                    exact_session_target(&request.session),
+                ],
             )?;
             if status != 0 {
                 if swap_current {
@@ -971,7 +1347,11 @@ mod platform {
             tmux_status(
                 request,
                 executor,
-                [os("attach-session"), os("-t"), request.session.clone()],
+                [
+                    os("attach-session"),
+                    os("-t"),
+                    exact_session_target(&request.session),
+                ],
             )
         }
     }
@@ -1861,6 +2241,7 @@ mod platform {
             child_paths: Option<(PathBuf, PathBuf)>,
             fail_window: Option<OsString>,
             exit_window: Option<OsString>,
+            panes_stdout: Vec<u8>,
         }
 
         impl Default for Recorder {
@@ -1879,6 +2260,7 @@ mod platform {
                     sleeps: 0,
                     fail_window: None,
                     exit_window: None,
+                    panes_stdout: Vec::new(),
                 }
             }
         }
@@ -1950,6 +2332,31 @@ mod platform {
                             stdout: Vec::new(),
                         })
                     }
+                    "list-panes" => Ok(ExecuteOutput {
+                        status: 0,
+                        stdout: self.panes_stdout.clone(),
+                    }),
+                    "respawn-pane" => {
+                        if let (Some(payload), Some(ready)) = (
+                            option_after(&command, "--payload"),
+                            option_after(&command, "--ready"),
+                        ) {
+                            let payload = PathBuf::from(payload);
+                            let ready = PathBuf::from(ready);
+                            self.child_paths = Some((payload, ready.clone()));
+                            if let Some(state) = &self.startup_state {
+                                fs::write(&ready, state)?;
+                            }
+                        }
+                        Ok(ExecuteOutput {
+                            status: 0,
+                            stdout: Vec::new(),
+                        })
+                    }
+                    "rename-window" | "select-window" | "select-pane" => Ok(ExecuteOutput {
+                        status: 0,
+                        stdout: Vec::new(),
+                    }),
                     "new-session" | "new-window" => {
                         let window = option_after(&command, "-n");
                         if window.is_some() && window == self.fail_window {
@@ -1972,10 +2379,14 @@ mod platform {
                                 fs::write(&ready, state)?;
                             }
                         }
-                        Ok(ExecuteOutput {
-                            status: 0,
-                            stdout: Vec::new(),
-                        })
+                        let stdout = if name == "new-window"
+                            && command.iter().any(|arg| arg == OsStr::new("-P"))
+                        {
+                            b"@9\t%9\n".to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        Ok(ExecuteOutput { status: 0, stdout })
                     }
                     "kill-session" => {
                         if let Some(target) = option_after(&command, "-t") {
@@ -3212,6 +3623,94 @@ mod platform {
                 "second existing fork session must remain untouched"
             );
         }
+
+        #[test]
+        fn reuse_attaches_live_target_without_killing_session() {
+            let mut req = request(&["-s", "omlo-demo", "-n", "omlo", "--", "omp", "--continue"]);
+            req.no_attach = false;
+            let mut recorder = Recorder {
+                current: Some(os("work")),
+                sessions: HashSet::from([os("omlo-demo")]),
+                panes_stdout: b"%1\t@1\t0\tomlo\tal\t0\n%2\t@2\t1\tfish\tfish\t0\n".to_vec(),
+                ..Default::default()
+            };
+            let status = run_exact_reuse_with(req, "omp", false, &environment(true), &mut recorder)
+                .unwrap();
+            assert_eq!(status, 0);
+            let commands: Vec<_> = recorder.tmux_records().collect();
+            assert!(!commands.iter().any(|c| c[0] == "kill-session" || c[0] == "respawn-pane" || c[0] == "new-window"));
+            assert!(commands.iter().any(|c| c[0] == "select-window" && c[2] == "@1"));
+            assert!(commands.iter().any(|c| c[0] == "switch-client" && c[2] == "=omlo-demo"));
+        }
+
+        #[test]
+        fn reuse_respawns_idle_shell_pane_and_renames_legacy_al_window() {
+            let req = request(&["-s", "omlo-demo", "-n", "omlo", "--", "omp", "--continue"]);
+            let mut recorder = Recorder {
+                current: Some(os("work")),
+                sessions: HashSet::from([os("omlo-demo")]),
+                panes_stdout: b"%1\t@1\t0\tal\tfish\t0\n%2\t@2\t1\tssh\tssh\t0\n".to_vec(),
+                ..Default::default()
+            };
+            let status = run_exact_reuse_with(req, "omp", false, &environment(true), &mut recorder)
+                .unwrap();
+            assert_eq!(status, 0);
+            let commands: Vec<_> = recorder.tmux_records().collect();
+            assert!(!commands.iter().any(|c| c[0] == "kill-session"));
+            assert!(commands.iter().any(|c| c[0] == "respawn-pane" && c.iter().any(|a| a == "%1")));
+            assert!(commands.iter().any(|c| c[0] == "rename-window" && c[2] == "@1" && c[3] == "omlo"));
+            assert!(commands.iter().any(|c| c[0] == "switch-client" && c[2] == "=omlo-demo"));
+        }
+
+        #[test]
+        fn reuse_opens_new_window_when_all_existing_panes_are_busy() {
+            let req = request(&["-s", "omlo-demo", "-n", "omlo", "--", "omp", "--continue"]);
+            let mut recorder = Recorder {
+                current: Some(os("work")),
+                sessions: HashSet::from([os("omlo-demo")]),
+                panes_stdout: b"%1\t@1\t0\tvim\tnvim\t0\n%2\t@2\t1\tssh\tssh\t0\n".to_vec(),
+                ..Default::default()
+            };
+            let status = run_exact_reuse_with(req, "omp", false, &environment(true), &mut recorder)
+                .unwrap();
+            assert_eq!(status, 0);
+            let commands: Vec<_> = recorder.tmux_records().collect();
+            assert!(!commands.iter().any(|c| c[0] == "kill-session" || c[0] == "respawn-pane"));
+            assert!(commands.iter().any(|c| c[0] == "new-window" && c.iter().any(|a| a == "=omlo-demo")));
+            assert!(commands.iter().any(|c| c[0] == "select-window" && c[2] == "@9"));
+            assert!(commands.iter().any(|c| c[0] == "switch-client" && c[2] == "=omlo-demo"));
+        }
+
+        #[test]
+        fn reuse_force_run_respects_no_attach_and_does_not_switch() {
+            let req = request(&[
+                "--no-attach",
+                "-s",
+                "omlo-demo",
+                "-n",
+                "omlo",
+                "--",
+                "omp",
+                "--resume",
+                "sid-1",
+            ]);
+            let mut recorder = Recorder {
+                current: Some(os("work")),
+                sessions: HashSet::from([os("omlo-demo")]),
+                panes_stdout: b"%1\t@1\t0\tomlo\tal\t0\n%2\t@2\t1\tomlo\tfish\t0\n".to_vec(),
+                ..Default::default()
+            };
+            let status = run_exact_reuse_with(req, "omp", true, &environment(true), &mut recorder)
+                .unwrap();
+            assert_eq!(status, 0);
+            let commands: Vec<_> = recorder.tmux_records().collect();
+            assert!(
+                !commands.iter().any(|c| c[0] == "respawn-pane"),
+                "force_run while agent is live must not hijack user's extra shell window"
+            );
+            assert!(commands.iter().any(|c| c[0] == "new-window"));
+            assert!(!commands.iter().any(|c| c[0] == "switch-client" || c[0] == "attach-session"));
+        }
     }
 }
 
@@ -3283,6 +3782,19 @@ mod platform {
 
     pub fn run_exact_unique_fallback(
         _session: &str,
+        _window: Option<&str>,
+        _no_attach: bool,
+        _primary: &crate::launcher::CommandSpec,
+        _fallback: Option<&crate::launcher::CommandSpec>,
+    ) -> Result<i32> {
+        unsupported()
+    }
+
+    pub fn run_exact_reuse_fallback(
+        _session: &str,
+        _window: Option<&str>,
+        _no_attach: bool,
+        _force_run: bool,
         _primary: &crate::launcher::CommandSpec,
         _fallback: Option<&crate::launcher::CommandSpec>,
     ) -> Result<i32> {
@@ -3338,5 +3850,6 @@ mod platform {
 
 pub use platform::{
     CommandMode, NamedWindow, Request, attach_session, fit_windows, run, run_argv, run_batch_windows,
-    run_child, run_exact, run_exact_fallback, run_exact_unique_fallback, run_named_windows,
+    run_child, run_exact, run_exact_fallback, run_exact_reuse_fallback, run_exact_unique_fallback,
+    run_named_windows,
 };

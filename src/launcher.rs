@@ -137,7 +137,10 @@ pub enum LaunchPlan {
     },
     Tmux {
         session: String,
+        window: String,
         unique_session: bool,
+        no_attach: bool,
+        force_run: bool,
         command: CommandSpec,
         fallback: Option<CommandSpec>,
     },
@@ -188,6 +191,8 @@ pub enum LauncherError {
     },
     #[error("{launcher}: --wt requires --host")]
     WorktreeRequiresHost { launcher: &'static str, code: i32 },
+    #[error("{launcher}: --no-attach requires --tmux")]
+    NoAttachRequiresTmux { launcher: &'static str, code: i32 },
     #[error("invalid worktree name {name:?}: {reason}")]
     InvalidWorktreeName {
         name: OsString,
@@ -257,6 +262,7 @@ impl LauncherError {
             Self::MissingValue { code, .. }
             | Self::OptionValue { code, .. }
             | Self::WorktreeRequiresHost { code, .. }
+            | Self::NoAttachRequiresTmux { code, .. }
             | Self::InvalidWorktreeName { code, .. }
             | Self::NotGitRepository { code, .. }
             | Self::NoSession { code, .. }
@@ -579,6 +585,12 @@ pub fn build_launcher(
             code: 2,
         });
     }
+    if common.no_attach && !common.tmux {
+        return Err(LauncherError::NoAttachRequiresTmux {
+            launcher: kind.as_str(),
+            code: 2,
+        });
+    }
 
     if let Some(host) = common.host {
         return build_remote(
@@ -586,6 +598,7 @@ pub fn build_launcher(
             host,
             common.worktree,
             common.tmux,
+            common.no_attach,
             common.args,
             common.tail,
             cwd,
@@ -594,6 +607,7 @@ pub fn build_launcher(
 
     let repo_root = find_repo_root(cwd);
     let is_fork = is_fork_invocation(kind, &common.args);
+    let force_run = !common.args.is_empty() || !common.tail.is_empty();
     // Local builds receive the protected tail appended to the tool args without
     // the `--` delimiter, preserving the established local passthrough behavior.
     let mut local_args = common.args;
@@ -621,7 +635,10 @@ pub fn build_launcher(
         };
         plan = LaunchPlan::Tmux {
             session,
+            window: kind.as_str().to_owned(),
             unique_session,
+            no_attach: common.no_attach,
+            force_run,
             command,
             fallback,
         };
@@ -656,6 +673,7 @@ fn is_fork_invocation(kind: LauncherKind, args: &[OsString]) -> bool {
 #[derive(Debug)]
 struct CommonArgs {
     tmux: bool,
+    no_attach: bool,
     host: Option<OsString>,
     worktree: Option<OsString>,
     args: Vec<OsString>,
@@ -669,6 +687,7 @@ struct CommonArgs {
 fn parse_common(kind: LauncherKind, argv: &[OsString]) -> Result<CommonArgs> {
     let mut parsed = CommonArgs {
         tmux: false,
+        no_attach: false,
         host: None,
         worktree: None,
         args: Vec::new(),
@@ -684,6 +703,8 @@ fn parse_common(kind: LauncherKind, argv: &[OsString]) -> Result<CommonArgs> {
             break;
         } else if arg == "--tmux" {
             parsed.tmux = true;
+        } else if arg == "--no-attach" {
+            parsed.no_attach = true;
         } else if arg == "--host" || arg == "--wt" {
             let option = if arg == "--host" { "--host" } else { "--wt" };
             index += 1;
@@ -747,6 +768,7 @@ fn build_remote(
     host: OsString,
     worktree: Option<OsString>,
     use_tmux: bool,
+    no_attach: bool,
     mut args: Vec<OsString>,
     tail: Vec<OsString>,
     cwd: &Path,
@@ -763,6 +785,9 @@ fn build_remote(
         None => remote_repo.clone(),
     };
 
+    if no_attach {
+        args.insert(0, os("--no-attach"));
+    }
     if use_tmux {
         args.insert(0, os("--tmux"));
     }
@@ -2100,10 +2125,21 @@ pub fn execute_plan(plan: &LaunchPlan) -> Result<i32> {
         }
         LaunchPlan::Tmux {
             session,
+            window,
             unique_session,
+            no_attach,
+            force_run,
             command,
             fallback,
-        } => execute_tmux(session, *unique_session, command, fallback.as_ref()),
+        } => execute_tmux(
+            session,
+            window,
+            *unique_session,
+            *no_attach,
+            *force_run,
+            command,
+            fallback.as_ref(),
+        ),
         LaunchPlan::Remote {
             host,
             repo_root,
@@ -2151,14 +2187,24 @@ fn execute_code_with_stderr(spec: &CommandSpec, stderr: Stdio) -> Result<i32> {
 
 fn execute_tmux(
     session: &str,
+    window: &str,
     unique_session: bool,
+    no_attach: bool,
+    force_run: bool,
     spec: &CommandSpec,
     fallback: Option<&CommandSpec>,
 ) -> Result<i32> {
     let result = if unique_session {
-        crate::tmux::run_exact_unique_fallback(session, spec, fallback)
+        crate::tmux::run_exact_unique_fallback(session, Some(window), no_attach, spec, fallback)
     } else {
-        crate::tmux::run_exact_fallback(session, spec, fallback)
+        crate::tmux::run_exact_reuse_fallback(
+            session,
+            Some(window),
+            no_attach,
+            force_run,
+            spec,
+            fallback,
+        )
     };
     result.map_err(|error| LauncherError::Execute {
         program: os("tmux"),
@@ -2975,15 +3021,20 @@ mod tests {
         .unwrap();
         let LaunchPlan::Tmux {
             session,
+            window,
             unique_session,
+            no_attach,
             command,
             fallback,
+            ..
         } = plan
         else {
             panic!("expected tmux plan")
         };
         assert_eq!(session, "agyo-project");
+        assert_eq!(window, "agyo");
         assert!(!unique_session);
+        assert!(!no_attach);
         assert_eq!(command.program, "agy");
         assert_eq!(
             command.args,
@@ -4785,14 +4836,47 @@ mod tests {
         match normal {
             LaunchPlan::Tmux {
                 session,
+                window,
                 unique_session,
+                no_attach,
+                force_run,
                 ..
             } => {
                 assert_eq!(session, "omlo-demo");
+                assert_eq!(window, "omlo");
                 assert!(!unique_session);
+                assert!(!no_attach);
+                assert!(!force_run);
             }
             other => panic!("expected tmux plan, got {other:?}"),
         }
+
+        let detached = build_launcher(
+            LauncherKind::Omp,
+            &strings(&["--tmux", "--no-attach"]),
+            home,
+            &project,
+        )
+        .unwrap();
+        match detached {
+            LaunchPlan::Tmux {
+                session,
+                window,
+                no_attach,
+                force_run,
+                ..
+            } => {
+                assert_eq!(session, "omlo-demo");
+                assert_eq!(window, "omlo");
+                assert!(no_attach);
+                assert!(!force_run);
+            }
+            other => panic!("expected detached tmux plan, got {other:?}"),
+        }
+
+        let err = build_launcher(LauncherKind::Omp, &[os("--no-attach")], home, &project)
+            .unwrap_err();
+        assert!(matches!(err, LauncherError::NoAttachRequiresTmux { code: 2, .. }));
 
         let bare_fork = build_launcher(
             LauncherKind::Omp,
