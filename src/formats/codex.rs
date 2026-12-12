@@ -582,11 +582,31 @@ fn compacted_text(payload: &Value) -> String {
     {
         return text.to_owned();
     }
-    payload
-        .get("replacement_history")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let Some(history) = payload.get("replacement_history").and_then(Value::as_array) else {
+        return String::new();
+    };
+    // Real server-side encrypted compactions put replayed user messages plus
+    // an opaque `{"type": "compaction", "encrypted_content": ...}` item inside
+    // `replacement_history`. Never mislabel a replayed user prompt as a
+    // compaction summary when an encrypted compaction entry is present.
+    let has_compaction_item = history
+        .iter()
+        .any(|item| item.get("type").and_then(Value::as_str) == Some("compaction"));
+    if has_compaction_item {
+        return history
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("compaction"))
+            .find_map(|item| {
+                ["summary", "text", "message"]
+                    .into_iter()
+                    .find_map(|key| item.get(key).and_then(Value::as_str))
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+    }
+    history
+        .iter()
         .find_map(|item| {
             first_text_from_content(item.get("content").unwrap_or(item))
                 .filter(|text| !text.is_empty())
@@ -1220,6 +1240,22 @@ mod tests {
         assert_eq!(
             session.hints.compaction_summary.as_deref(),
             Some("prior context")
+        );
+    }
+
+    #[test]
+    fn encrypted_compaction_replacement_history_does_not_mislabel_user_prompt() {
+        let compacted = r#"{"timestamp":"2026-07-29T06:04:37.500Z","type":"compacted","payload":{"message":"","replacement_history":[{"type":"message","role":"user","content":[{"type":"input_text","text":"first user prompt"}]},{"type":"compaction","encrypted_content":"gAAAAABopaque"}]}}"#;
+        let file = session_file(&[META, compacted, USER_RESPONSE]);
+        let session = parse(file.path()).expect("parse");
+        assert_eq!(session.hints.compaction_summary, None);
+        assert!(
+            session.messages.iter().all(|message| {
+                !message
+                    .parts
+                    .iter()
+                    .any(|part| matches!(part, ContentPart::Note { kind, .. } if kind == "compaction"))
+            })
         );
     }
 

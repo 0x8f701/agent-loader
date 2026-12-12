@@ -422,6 +422,26 @@ pub fn compaction_note(summary: Option<&str>) -> Option<Message> {
     ))
 }
 
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let mut value = 0_u32;
+        for (index, byte) in chunk.iter().enumerate() {
+            value |= u32::from(*byte) << (16 - 8 * index);
+        }
+        for index in 0..=chunk.len() {
+            out.push(char::from(
+                ALPHABET[((value >> (18 - 6 * index)) & 0x3f) as usize],
+            ));
+        }
+        for _ in chunk.len()..3 {
+            out.push('=');
+        }
+    }
+    out
+}
+
 fn thinking_part(object: &serde_json::Map<String, Value>) -> Option<ContentPart> {
     let text = ["thinking", "text", "summary"]
         .into_iter()

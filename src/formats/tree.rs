@@ -32,6 +32,8 @@ pub struct TreeNode<'a> {
     pub short_summary: Option<&'a str>,
     pub first_kept_entry_id: Option<&'a str>,
     pub retained_tail: Option<&'a Value>,
+    pub target_id: Option<&'a str>,
+    pub replacement: Option<&'a Value>,
 }
 
 /// Resolve the active branch as an ordered slice of nodes, root → leaf.
@@ -75,8 +77,38 @@ pub fn active_path<'a>(nodes: &'a [TreeNode<'a>]) -> Vec<&'a TreeNode<'a>> {
 /// Project an ordered (root → leaf) path of nodes into portable `Message`s,
 /// keeping recognized `user`/`assistant`/`tool` roles and every content part.
 pub fn project_messages<'a>(path: &[&'a TreeNode<'a>]) -> Vec<Message> {
-    path.iter()
-        .filter_map(|node| parsed_message(node.role, node.content, node.timestamp))
+    project_slice_with_edits(path.iter().copied())
+}
+
+fn project_slice_with_edits<'a>(nodes: impl IntoIterator<Item = &'a TreeNode<'a>>) -> Vec<Message> {
+    let selected: Vec<&'a TreeNode<'a>> = nodes.into_iter().collect();
+    // Pi 1.9.0 `context_edit` entries apply on the active branch: the latest
+    // edit for a given `targetId` wins. `Value::Null` omits the target entry;
+    // any string or content-block array replaces its content while preserving
+    // its role and timestamp.
+    let mut edits: HashMap<&'a str, &'a Value> = HashMap::new();
+    for node in &selected {
+        if node.entry_type == Some("context_edit") {
+            if let (Some(target), Some(replacement)) = (node.target_id, node.replacement) {
+                if !target.is_empty() {
+                    edits.insert(target, replacement);
+                }
+            }
+        }
+    }
+    selected
+        .into_iter()
+        .filter_map(|node| {
+            if node.entry_type == Some("context_edit") {
+                return None;
+            }
+            let content = match edits.get(node.id).copied() {
+                Some(Value::Null) => return None,
+                Some(replacement) => Some(replacement),
+                None => node.content,
+            };
+            parsed_message(node.role, content, node.timestamp)
+        })
         .collect()
 }
 
@@ -110,22 +142,19 @@ pub fn project_native_messages<'a>(path: &[&'a TreeNode<'a>]) -> Vec<Message> {
                 )
             })
             .collect();
-        messages.extend(
-            path[index + 1..]
-                .iter()
-                .filter_map(|node| parsed_message(node.role, node.content, node.timestamp)),
-        );
+        messages.extend(project_slice_with_edits(path[index + 1..].iter().copied()));
         return messages;
     }
     let start = compaction
         .first_kept_entry_id
         .and_then(|id| path[..index].iter().position(|node| node.id == id))
         .unwrap_or(index);
-    path[start..index]
-        .iter()
-        .chain(path[index + 1..].iter())
-        .filter_map(|node| parsed_message(node.role, node.content, node.timestamp))
-        .collect()
+    project_slice_with_edits(
+        path[start..index]
+            .iter()
+            .chain(path[index + 1..].iter())
+            .copied(),
+    )
 }
 
 #[cfg(test)]
@@ -152,6 +181,8 @@ mod tests {
             short_summary: None,
             first_kept_entry_id: None,
             retained_tail: None,
+            target_id: None,
+            replacement: None,
         }
     }
 

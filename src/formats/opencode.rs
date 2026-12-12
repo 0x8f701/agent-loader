@@ -181,8 +181,10 @@ fn decode(export: &Value, path: &Path) -> Result<Session> {
     validate_links(export)?;
     let info = &export["info"];
     let mut hints = SessionHints::default();
-    hints.model = info["model"]["id"].as_str().map(str::to_owned);
-    hints.provider = info["model"]["providerID"].as_str().map(str::to_owned);
+    let session_model = info["model"]["id"].as_str().map(str::to_owned);
+    let session_provider = info["model"]["providerID"].as_str().map(str::to_owned);
+    hints.model.clone_from(&session_model);
+    hints.provider.clone_from(&session_provider);
     let mut messages = Vec::new();
     let revert = &info["revert"];
     for entry in export["messages"].as_array().ok_or_else(|| anyhow!("missing OpenCode messages"))? {
@@ -190,27 +192,67 @@ fn decode(export: &Value, path: &Path) -> Result<Session> {
         let at_revert = message["id"] == revert["messageID"] && !revert["messageID"].is_null();
         if at_revert && revert["partID"].is_null() { break }
         let role = match text(message, "role")? { "user" => Role::User, "assistant" => Role::Assistant, _ => bail!("unsupported OpenCode message role") };
-        if hints.model.is_none() {
-            hints.model = message["modelID"].as_str().or_else(|| message["model"]["modelID"].as_str()).map(str::to_owned);
+        if session_model.is_none() {
+            if let Some(model) = message["modelID"].as_str().or_else(|| message["model"]["modelID"].as_str()) {
+                hints.model = Some(model.to_owned());
+            }
         }
-        if hints.provider.is_none() {
-            hints.provider = message["providerID"].as_str().or_else(|| message["model"]["providerID"].as_str()).map(str::to_owned);
+        if session_provider.is_none() {
+            if let Some(provider) = message["providerID"].as_str().or_else(|| message["model"]["providerID"].as_str()) {
+                hints.provider = Some(provider.to_owned());
+            }
         }
+        let message_time = timestamp(&message["time"]["created"]);
         let mut parts = Vec::new();
+        let mut emitted_any = false;
+        let mut summary_parts = Vec::new();
         if let Some(system) = message["system"].as_str() {
             parts.push(ContentPart::Note { kind: "system".into(), text: system.into() });
         }
         for part in entry["parts"].as_array().ok_or_else(|| anyhow!("missing OpenCode parts"))? {
             if at_revert && part["id"] == revert["partID"] { break }
+            if role == Role::Assistant && text(part, "type")? == "tool" {
+                let id = text(part, "callID")?.to_owned();
+                parts.push(ContentPart::ToolUse { id: id.clone(), name: text(part, "tool")?.into(), input: part["state"]["input"].clone() });
+                let state = &part["state"];
+                match text(state, "status")? {
+                    "completed" | "error" => {
+                        if message["summary"] == true {
+                            summary_parts.extend(parts.iter().cloned());
+                        }
+                        messages.push(Message::from_parts(role, std::mem::take(&mut parts), message_time.clone()));
+                        emitted_any = true;
+                        let error = state["status"] == "error";
+                        let mut tool_parts = vec![ContentPart::ToolResult {
+                            tool_use_id: id,
+                            content: text(state, if error { "error" } else { "output" })?.into(),
+                            is_error: error,
+                        }];
+                        if let Some(attachments) = state["attachments"].as_array() {
+                            for attachment in attachments { decode_part(attachment, &mut tool_parts)?; }
+                        }
+                        if message["summary"] == true {
+                            summary_parts.extend(tool_parts.iter().cloned());
+                        }
+                        messages.push(Message::from_parts(Role::Tool, tool_parts, message_time.clone()));
+                    }
+                    "pending" | "running" => (),
+                    _ => bail!("unsupported OpenCode tool status"),
+                }
+                continue;
+            }
             decode_part(part, &mut parts)?;
         }
         if let Some(error) = message.get("error") {
             parts.push(ContentPart::Note { kind: "opencode.error".into(), text: error.to_string() });
         }
         if message["summary"] == true {
-            hints.compaction_summary = Some(crate::domain::joined_text(&parts));
+            summary_parts.extend(parts.iter().cloned());
+            hints.compaction_summary = Some(crate::domain::joined_text(&summary_parts));
         }
-        messages.push(Message::from_parts(role, parts, timestamp(&message["time"]["created"])));
+        if !parts.is_empty() || !emitted_any {
+            messages.push(Message::from_parts(role, parts, message_time));
+        }
         if at_revert { break }
     }
     Ok(Session { tool: SourceTool::OpenCode, session_id: text(info,"id")?.into(),
@@ -242,6 +284,7 @@ fn decode_part(part: &Value, parts: &mut Vec<ContentPart>) -> Result<()> {
                 _ => bail!("unsupported OpenCode tool status"),
             }
         }
+        "step-start" | "step-finish" => (),
         _ => parts.push(ContentPart::Note { kind: RAW_PART.into(), text: part.to_string() }),
     }
     if part["type"] == "reasoning" && part.get("metadata").is_some() {
@@ -274,7 +317,7 @@ fn validate_links(export: &Value) -> Result<()> {
             validate_part_links(part, session_id, id, &mut part_ids)?;
         }
     }
-    if let Some(revert) = export["info"].get("revert") {
+    if let Some(revert) = export["info"].get("revert").filter(|value| !value.is_null()) {
         if !user_ids.contains(revert["messageID"].as_str().unwrap_or(""))
             && !message_ids.contains(revert["messageID"].as_str().unwrap_or("")) {
             bail!("invalid OpenCode revert message reference");
@@ -361,17 +404,36 @@ fn encode(session: &Session, id: &str) -> Result<Value> {
                     fold_result(part,&mut entries,&calls,time)?;
                     last_call = Some(tool_use_id.as_str());
                 } else if let Some(call) = last_call {
-                    let &(owner, position) = calls.get(call).ok_or_else(|| anyhow!("orphan OpenCode tool attachment"))?;
-                    let owner_id = text(&entries[owner]["info"],"id")?.to_owned();
-                    let mut attachment = encode_part(part,time)?;
-                    if attachment["type"] != "file" { bail!("unsupported OpenCode tool result attachment") }
-                    remap_part(&mut attachment,id,&owner_id,&mut ids)?;
-                    let state = &mut entries[owner]["parts"][position]["state"];
-                    if state.get("attachments").is_none() { state["attachments"] = json!([]); }
-                    state["attachments"].as_array_mut().ok_or_else(|| anyhow!("invalid tool attachments"))?.push(attachment);
+                    attach_tool_part(part, call, &mut entries, &calls, id, &mut ids, time)?;
                 } else { bail!("OpenCode tool content has no result") }
             }
             continue;
+        }
+        let mut remaining_parts = parts;
+        if message.role == Role::User
+            && remaining_parts.iter().any(|part| matches!(part, ContentPart::ToolResult { .. }))
+        {
+            let mut non_tool_parts = Vec::new();
+            let mut last_call: Option<String> = None;
+            for part in remaining_parts {
+                match part {
+                    ContentPart::ToolResult { ref tool_use_id, .. } => {
+                        fold_result(&part, &mut entries, &calls, time)?;
+                        last_call = Some(tool_use_id.clone());
+                    }
+                    ContentPart::Image { .. } if last_call.is_some() && non_tool_parts.is_empty() => {
+                        attach_tool_part(&part, last_call.as_deref().unwrap(), &mut entries, &calls, id, &mut ids, time)?;
+                    }
+                    other => {
+                        last_call = None;
+                        non_tool_parts.push(other);
+                    }
+                }
+            }
+            if non_tool_parts.is_empty() {
+                continue;
+            }
+            remaining_parts = non_tool_parts;
         }
         let role = if message.role == Role::User { "user" } else { "assistant" };
         if role == "assistant" && parent.is_none() {
@@ -393,7 +455,7 @@ fn encode(session: &Session, id: &str) -> Result<Value> {
         };
         let index = entries.len();
         entries.push(json!({"info":info,"parts":[]}));
-        for part in parts {
+        for part in remaining_parts {
             if let ContentPart::Note { kind, text: raw } = &part {
                 if kind == "opencode.part-metadata" {
                     let mut original = object_json(raw)?;
@@ -457,6 +519,35 @@ fn remap_part(part: &mut Value, session: &str, message: &str, ids: &mut Ids) -> 
     if let Some(attachments) = part.get_mut("state").and_then(|s| s.get_mut("attachments")).and_then(Value::as_array_mut) {
         for attachment in attachments { remap_part(attachment,session,message,ids)?; }
     }
+    Ok(())
+}
+
+fn attach_tool_part(
+    part: &ContentPart,
+    call: &str,
+    entries: &mut [Value],
+    calls: &HashMap<String, (usize, usize)>,
+    session_id: &str,
+    ids: &mut Ids,
+    time: i64,
+) -> Result<()> {
+    let &(owner, position) = calls
+        .get(call)
+        .ok_or_else(|| anyhow!("orphan OpenCode tool attachment"))?;
+    let owner_id = text(&entries[owner]["info"], "id")?.to_owned();
+    let mut attachment = encode_part(part, time)?;
+    if attachment["type"] != "file" {
+        bail!("unsupported OpenCode tool result attachment")
+    }
+    remap_part(&mut attachment, session_id, &owner_id, ids)?;
+    let state = &mut entries[owner]["parts"][position]["state"];
+    if state.get("attachments").is_none() {
+        state["attachments"] = json!([]);
+    }
+    state["attachments"]
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("invalid tool attachments"))?
+        .push(attachment);
     Ok(())
 }
 
@@ -697,6 +788,70 @@ mod tests {
         assert_eq!(export["messages"][0]["parts"][0]["id"],"prt_a");
         assert_eq!(decode(&export,Path::new("synthetic")).unwrap().messages[0].text,"A\nB");
         assert!(reject_row_collisions(&connection,&export).is_err());
+    }
+
+    #[test]
+    fn tool_decode_splits_role_tool_and_user_tool_result_encode_omits_empty_users() {
+        // Simulate a Claude-style session where ToolResult lives inside Role::User.
+        let mut session = sample();
+        session.messages.push(Message::from_parts(
+            Role::Assistant,
+            vec![
+                ContentPart::Text("Calling tool".into()),
+                ContentPart::ToolUse { id: "call-1".into(), name: "Read".into(), input: json!({"path": "a.rs"}) },
+            ],
+            None,
+        ));
+        session.messages.push(Message::from_parts(
+            Role::User,
+            vec![ContentPart::ToolResult { tool_use_id: "call-1".into(), content: "file body".into(), is_error: false }],
+            None,
+        ));
+        session.messages.push(Message::plain(Role::Assistant, "All done", None));
+
+        let export = encode(&session, "ses_synthetic").unwrap();
+        validate_links(&export).unwrap();
+        let msg_entries = export["messages"].as_array().unwrap();
+        // No phantom empty user message should be created for the tool-result-only user turn.
+        assert_eq!(msg_entries.len(), 3);
+        assert!(msg_entries.iter().all(|entry| !entry["parts"].as_array().unwrap().is_empty()));
+
+        // Decoding must place ToolResult in Role::Tool, never inside Role::Assistant.
+        let decoded = decode(&export, Path::new("synthetic.json")).unwrap();
+        assert!(decoded.messages.iter().any(|m| {
+            m.role == Role::Tool
+                && m.parts.iter().any(|p| matches!(p, ContentPart::ToolResult { tool_use_id, .. } if tool_use_id == "call-1"))
+        }));
+        assert!(decoded.messages.iter().all(|m| {
+            m.role != Role::Assistant
+                || !m.parts.iter().any(|p| matches!(p, ContentPart::ToolResult { .. }))
+        }));
+    }
+
+    #[test]
+    fn explicit_null_revert_and_step_framing_parts_are_handled_cleanly() {
+        let mut export = encode(&sample(), "ses_synthetic").unwrap();
+        export["info"]["revert"] = Value::Null;
+        let msg_id = export["messages"][0]["info"]["id"].clone();
+        export["messages"][0]["parts"].as_array_mut().unwrap().push(json!({
+            "id": "prt_000000000000000000000099",
+            "sessionID": "ses_synthetic",
+            "messageID": msg_id,
+            "type": "step-start"
+        }));
+        export["messages"][0]["parts"].as_array_mut().unwrap().push(json!({
+            "id": "prt_000000000000000000000100",
+            "sessionID": "ses_synthetic",
+            "messageID": msg_id,
+            "type": "step-finish",
+            "reason": "stop",
+            "cost": 0,
+            "tokens": {}
+        }));
+        validate_links(&export).unwrap();
+        let decoded = decode(&export, Path::new("synthetic.json")).unwrap();
+        assert_eq!(decoded.messages.len(), 1);
+        assert!(decoded.messages[0].parts.iter().all(|p| !matches!(p, ContentPart::Note { kind, .. } if kind == RAW_PART)));
     }
 }
 

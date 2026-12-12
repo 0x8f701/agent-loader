@@ -32,6 +32,7 @@ pub fn parse(path: &Path) -> Result<Session> {
 
     let mut session_id = fallback_id(path);
     let mut cwd = fallback_cwd(path);
+    let mut custom_title: Option<String> = None;
     let mut summary: Option<String> = None;
     for record in &records {
         if let Some(value) = record.session_id() {
@@ -39,6 +40,9 @@ pub fn parse(path: &Path) -> Result<Session> {
         }
         if let Some(value) = record.cwd() {
             cwd = PathBuf::from(value);
+        }
+        if let Some(title) = record.raw_str("customTitle") {
+            custom_title = Some(normalize(&title, 100));
         }
         if let Some(source) = record.summary_source() {
             summary = Some(normalize(&source, 100));
@@ -51,7 +55,9 @@ pub fn parse(path: &Path) -> Result<Session> {
         .first()
         .and_then(|index| records[*index].timestamp());
     let messages = project_messages(&records, &active_path, include_sidechain);
-    let summary = summary.unwrap_or_else(|| summarize_messages(&messages));
+    let summary = custom_title
+        .or(summary)
+        .unwrap_or_else(|| summarize_messages(&messages));
     let mut hints = session_hints(
         active_path
             .iter()
@@ -985,10 +991,11 @@ impl Record {
         self.raw_str("timestamp")
     }
 
-    /// Summary source with `aiTitle` > `summary` > `title` priority (raw
-    /// value, pre-normalization), read from any record.
+    /// Summary source with `customTitle` > `aiTitle` > `summary` > `title`
+    /// priority (raw value, pre-normalization), read from any record.
     pub fn summary_source(&self) -> Option<String> {
-        self.raw_str("aiTitle")
+        self.raw_str("customTitle")
+            .or_else(|| self.raw_str("aiTitle"))
             .or_else(|| self.raw_str("summary"))
             .or_else(|| self.raw_str("title"))
     }
@@ -2260,5 +2267,17 @@ mod tests {
                 data: "c3ludGhldGlj".to_owned(),
             },
         ]);
+    }
+
+    #[test]
+    fn custom_title_overrides_ai_title_and_summary() {
+        let file = write_session(&[
+            &user("u1", None, r#""initial prompt""#),
+            r#"{"type":"ai-title","aiTitle":"Auto Generated","sessionId":"s1"}"#,
+            r#"{"type":"custom-title","customTitle":"custom-session-title","sessionId":"s1"}"#,
+            r#"{"type":"ai-title","aiTitle":"Later Auto Title","sessionId":"s1"}"#,
+        ]);
+        let session = parse(file.path()).expect("parse");
+        assert_eq!(session.summary, "custom-session-title");
     }
 }

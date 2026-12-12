@@ -107,6 +107,8 @@ pub fn parse(path: &Path) -> Result<Session> {
             short_summary: None,
             first_kept_entry_id: object.get("firstKeptEntryId").and_then(Value::as_str),
             retained_tail: object.get("retainedTail"),
+            target_id: object.get("targetId").and_then(Value::as_str),
+            replacement: object.get("replacement"),
         });
     }
 
@@ -1236,5 +1238,31 @@ mod tests {
         assert!(encoded.starts_with("--"));
         assert!(encoded.ends_with("--"));
         assert!(!encoded.contains(".."));
+    }
+
+    #[test]
+    fn context_edit_omits_and_replaces_messages_on_active_branch() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        use std::io::Write;
+        writeln!(file, r#"{{"type":"session","version":3,"id":"pi-edit","timestamp":"2026-12-01T00:00:00Z","cwd":"/workspace/project"}}"#).unwrap();
+        writeln!(file, r#"{{"type":"message","id":"m1","parentId":null,"timestamp":"2026-12-01T00:00:01Z","message":{{"role":"user","content":"secret prompt"}}}}"#).unwrap();
+        writeln!(file, r#"{{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-01T00:00:02Z","message":{{"role":"assistant","content":[{{"type":"text","text":"original answer"}}]}}}}"#).unwrap();
+        writeln!(file, r#"{{"type":"context_edit","id":"e1","parentId":"m2","timestamp":"2026-12-01T00:00:03Z","targetId":"m1","replacement":null}}"#).unwrap();
+        writeln!(file, r#"{{"type":"context_edit","id":"e2","parentId":"e1","timestamp":"2026-12-01T00:00:04Z","targetId":"m2","replacement":"redacted answer"}}"#).unwrap();
+        writeln!(file, r#"{{"type":"message","id":"m3","parentId":"e2","timestamp":"2026-12-01T00:00:05Z","message":{{"role":"user","content":"follow up"}}}}"#).unwrap();
+
+        let session = parse(file.path()).unwrap();
+        let summary_pairs: Vec<(crate::domain::Role, &str)> = session
+            .messages
+            .iter()
+            .map(|m| (m.role, m.text.as_str()))
+            .collect();
+        assert_eq!(
+            summary_pairs,
+            vec![
+                (crate::domain::Role::Assistant, "redacted answer"),
+                (crate::domain::Role::User, "follow up"),
+            ]
+        );
     }
 }

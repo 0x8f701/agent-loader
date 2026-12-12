@@ -36,7 +36,7 @@ The installer verifies every download against the release's `SHA256SUMS` and ins
 Pin a specific release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/0x8f701/agent-loader/main/install.sh | bash -s -- --version v0.13.2
+curl -fsSL https://raw.githubusercontent.com/0x8f701/agent-loader/main/install.sh | bash -s -- --version v0.13.3
 ```
 
 If `al` is not on PATH after installation, open a new terminal or use the full path printed during install.
@@ -340,14 +340,24 @@ Workflow: [`.github/workflows/release.yml`](.github/workflows/release.yml)
 ### Artifacts
 
 | Asset | Example |
-| macOS arm64 | `al-0.13.2-aarch64-apple-darwin.tar.gz` |
-| macOS x86_64 | `al-0.13.2-x86_64-apple-darwin.tar.gz` |
-| Linux x86_64 (glibc 2.31+) | `al-0.13.2-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux arm64 (glibc 2.31+) | `al-0.13.2-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows x86_64 | `al-0.13.2-x86_64-pc-windows-msvc.zip` |
+| macOS arm64 | `al-0.13.3-aarch64-apple-darwin.tar.gz` |
+| macOS x86_64 | `al-0.13.3-x86_64-apple-darwin.tar.gz` |
+| Linux x86_64 (glibc 2.31+) | `al-0.13.3-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux arm64 (glibc 2.31+) | `al-0.13.3-aarch64-unknown-linux-gnu.tar.gz` |
+| Windows x86_64 | `al-0.13.3-x86_64-pc-windows-msvc.zip` |
 | Checksums | `SHA256SUMS` |
 
-The tag must match `Cargo.toml` version exactly (`v0.13.2` ↔ `0.13.2`) or the build fails.
+The tag must match `Cargo.toml` version exactly (`v0.13.3` ↔ `0.13.3`) or the build fails.
+
+### 0.13.3
+
+- Fixed cross-format `tool_result` role handling across Pi, RPi, OMP, OpenCode, Claude, and Droid:
+  - Pi, RPi, and OMP emitters now consistently split `tool_result` blocks into native `role: "toolResult"` records (including parallel tool calls and Claude/Droid `user`-wrapped tool results).
+  - OpenCode decoding now emits completed/error tool outputs as separate `Role::Tool` messages instead of embedding `tool_result` inside `Role::Assistant`, and skips `step-start`/`step-finish` framing noise; OpenCode encoding now folds `Role::User` tool results without leaving phantom empty `user` messages; validation tolerates explicit `"revert": null` and tracks the latest message model/provider.
+  - Claude and Droid emitters defensively split any stray assistant `tool_result` into a `user` turn.
+- Fixed Codex runtime discovery when targeting `codex`: parses `codex doctor --json` output even when unrelated checks fail as long as `config.load` is `ok`, and skips built-in OpenAI catalog gating for custom model providers.
+- Fixed OMP 19.x content-addressed image blobs (`blob:sha256:<hex>`): resolves bytes from `<omp-agent-dir>/blobs/<hex>` into standard base64 (degrading missing blobs to a note instead of emitting invalid base64 or failing Antigravity writes).
+- Added Claude `custom-title` (`customTitle`) summary precedence, Pi 1.9.0 `context_edit` branch projection (omission and content replacement), and guarded Codex encrypted `compacted.replacement_history` so replayed user prompts are not mislabeled as compaction summaries.
 
 ### 0.13.2
 

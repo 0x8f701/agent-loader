@@ -314,15 +314,65 @@ fn codex_runtime_from_doctor() -> Result<CodexRuntime> {
     let doctor =
         command_output_with_timeout("codex", &["doctor", "--json"], Duration::from_secs(15))
             .context("running codex doctor --json")?;
-    if !doctor.status.success() {
-        let detail = String::from_utf8_lossy(&doctor.stderr).trim().to_owned();
-        if detail.is_empty() {
-            bail!("cannot read Codex effective configuration");
-        }
-        bail!("cannot read Codex effective configuration: {detail}");
+    let runtime = parse_codex_doctor_runtime(
+        &doctor.stdout,
+        &doctor.stderr,
+        doctor.status.success(),
+    )?;
+    if !runtime.provider.eq_ignore_ascii_case("openai") {
+        return Ok(runtime);
     }
-    let report: Value =
-        serde_json::from_slice(&doctor.stdout).context("parsing codex doctor response")?;
+
+    let catalog =
+        command_output_with_timeout("codex", &["debug", "models"], Duration::from_secs(15))
+            .context("running codex debug models")?;
+    if !catalog.status.success() {
+        let detail = String::from_utf8_lossy(&catalog.stderr).trim().to_owned();
+        if detail.is_empty() {
+            bail!("cannot read Codex model catalog");
+        }
+        bail!("cannot read Codex model catalog: {detail}");
+    }
+    let catalog_payload: Value =
+        serde_json::from_slice(&catalog.stdout).context("parsing codex model catalog")?;
+    let available = catalog_payload
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("cannot resolve Codex runtime state: model catalog is malformed"))?;
+    if !available
+        .iter()
+        .any(|entry| entry.get("slug").and_then(Value::as_str) == Some(runtime.model.as_str()))
+    {
+        bail!(
+            "cannot resolve Codex runtime state: configured model {:?} is not available",
+            runtime.model
+        );
+    }
+    Ok(runtime)
+}
+
+fn parse_codex_doctor_runtime(stdout: &[u8], stderr: &[u8], success: bool) -> Result<CodexRuntime> {
+    // `codex doctor --json` exits 1 whenever any unrelated check (such as
+    // `auth.credentials` in a shell without the provider API key) fails, even
+    // though stdout still contains a valid JSON report with `config.load: ok`.
+    let report = match serde_json::from_slice::<Value>(stdout) {
+        Ok(report) => report,
+        Err(error) => {
+            if !success {
+                let detail = String::from_utf8_lossy(stderr).trim().to_owned();
+                if detail.is_empty() {
+                    bail!("cannot read Codex effective configuration");
+                }
+                bail!("cannot read Codex effective configuration: {detail}");
+            }
+            return Err(error).context("parsing codex doctor response");
+        }
+    };
+    if let Some(status) = report.pointer("/checks/config.load/status").and_then(Value::as_str) {
+        if status != "ok" {
+            bail!("cannot resolve Codex runtime state: config.load check status is {status:?}");
+        }
+    }
     let details = report
         .pointer("/checks/config.load/details")
         .and_then(Value::as_object)
@@ -345,29 +395,6 @@ fn codex_runtime_from_doctor() -> Result<CodexRuntime> {
         .ok_or_else(|| {
             anyhow!("cannot resolve Codex runtime state: doctor report missing model")
         })?;
-
-    let catalog =
-        command_output_with_timeout("codex", &["debug", "models"], Duration::from_secs(15))
-            .context("running codex debug models")?;
-    if !catalog.status.success() {
-        let detail = String::from_utf8_lossy(&catalog.stderr).trim().to_owned();
-        if detail.is_empty() {
-            bail!("cannot read Codex model catalog");
-        }
-        bail!("cannot read Codex model catalog: {detail}");
-    }
-    let catalog_payload: Value =
-        serde_json::from_slice(&catalog.stdout).context("parsing codex model catalog")?;
-    let available = catalog_payload
-        .get("models")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("cannot resolve Codex runtime state: model catalog is malformed"))?;
-    if !available
-        .iter()
-        .any(|entry| entry.get("slug").and_then(Value::as_str) == Some(model))
-    {
-        bail!("cannot resolve Codex runtime state: configured model {model:?} is not available");
-    }
     Ok(CodexRuntime {
         provider: provider.to_owned(),
         model: model.to_owned(),
@@ -455,14 +482,7 @@ pub fn emit_with_defaults<D: EmitDefaults>(
 
     match target {
         TargetTool::Pi | TargetTool::Rpi => {
-            let records = emit_pi(
-                session,
-                cwd,
-                &session_id,
-                start,
-                target == TargetTool::Rpi,
-                defaults,
-            );
+            let records = emit_pi(session, cwd, &session_id, start, defaults);
             write_jsonl(&output, &records)?;
         }
         TargetTool::Omp => {
@@ -583,7 +603,6 @@ fn emit_pi<D: EmitDefaults>(
     cwd: &str,
     session_id: &str,
     start: DateTime<Utc>,
-    split_user_tool_results: bool,
     defaults: &mut D,
 ) -> Vec<Value> {
     let provider = session
@@ -651,15 +670,7 @@ fn emit_pi<D: EmitDefaults>(
         if rest.is_empty() {
             continue;
         }
-        let fragments = if split_user_tool_results && message.role == Role::User {
-            rpi_user_fragments(rest, message.timestamp.clone())
-        } else {
-            vec![Message::from_parts(
-                message.role,
-                rest,
-                message.timestamp.clone(),
-            )]
-        };
+        let fragments = tree_message_fragments(message.role, rest, message.timestamp.clone());
         for fragment in fragments {
             push_pi_message_record(
                 &mut records,
@@ -676,31 +687,69 @@ fn emit_pi<D: EmitDefaults>(
     records
 }
 
-fn rpi_user_fragments(parts: Vec<ContentPart>, timestamp: Option<String>) -> Vec<Message> {
-    let mut fragments = Vec::new();
-    let mut user_parts = Vec::new();
+fn tree_message_fragments(
+    role: Role,
+    parts: Vec<ContentPart>,
+    timestamp: Option<String>,
+) -> Vec<Message> {
+    if !parts
+        .iter()
+        .any(|part| matches!(part, ContentPart::ToolResult { .. }))
+    {
+        return vec![Message::from_parts(role, parts, timestamp)];
+    }
+    let mut fragments: Vec<Message> = Vec::new();
+    let mut buffered: Vec<ContentPart> = Vec::new();
+    let mut attach_images_to_tool = false;
     for part in parts {
-        if matches!(part, ContentPart::ToolResult { .. }) {
-            if !user_parts.is_empty() {
+        match part {
+            ContentPart::ToolResult { .. } => {
+                if !buffered.is_empty() {
+                    fragments.push(Message::from_parts(
+                        role,
+                        std::mem::take(&mut buffered),
+                        timestamp.clone(),
+                    ));
+                }
                 fragments.push(Message::from_parts(
-                    Role::User,
-                    std::mem::take(&mut user_parts),
+                    Role::Tool,
+                    vec![part],
                     timestamp.clone(),
                 ));
+                attach_images_to_tool = true;
             }
-            fragments.push(Message::from_parts(
-                Role::Tool,
-                vec![part],
-                timestamp.clone(),
-            ));
-        } else {
-            user_parts.push(part);
+            ContentPart::Image { .. }
+                if role == Role::Tool && attach_images_to_tool && buffered.is_empty() =>
+            {
+                if let Some(tool_message) = fragments.last_mut() {
+                    tool_message.parts.push(part);
+                }
+            }
+            other => {
+                attach_images_to_tool = false;
+                buffered.push(other);
+            }
         }
     }
-    if !user_parts.is_empty() {
-        fragments.push(Message::from_parts(Role::User, user_parts, timestamp));
+    if !buffered.is_empty() {
+        fragments.push(Message::from_parts(role, buffered, timestamp));
     }
     fragments
+}
+
+fn split_assistant_tool_results(
+    role: Role,
+    parts: Vec<ContentPart>,
+    timestamp: Option<String>,
+) -> Vec<Message> {
+    if role != Role::Assistant
+        || !parts
+            .iter()
+            .any(|part| matches!(part, ContentPart::ToolResult { .. }))
+    {
+        return vec![Message::from_parts(role, parts, timestamp)];
+    }
+    tree_message_fragments(role, parts, timestamp)
 }
 
 fn push_pi_message_record<D: EmitDefaults>(
@@ -816,23 +865,18 @@ fn emit_omp<D: EmitDefaults>(
         if rest.is_empty() {
             continue;
         }
-        let rest_message = Message::from_parts(message.role, rest, message.timestamp.clone());
-        let message_id = short_id(defaults.next_uuid());
-        records.push(json!({
-            "type": "message",
-            "id": message_id,
-            "parentId": parent_id,
-            "timestamp": fmt_iso(timestamp),
-            "message": pi_message_payload(
-                &rest_message,
+        for fragment in tree_message_fragments(message.role, rest, message.timestamp.clone()) {
+            push_pi_message_record(
+                &mut records,
+                &mut parent_id,
+                &fragment,
                 timestamp,
                 defaults,
                 provider,
                 model,
                 &mut tool_names,
-            ),
-        }));
-        parent_id = message_id;
+            );
+        }
     }
     Ok(records)
 }
@@ -944,25 +988,28 @@ fn emit_droid<D: EmitDefaults>(
         if rest.is_empty() {
             continue;
         }
-        let rest_message = Message::from_parts(message.role, rest, message.timestamp.clone());
-        let message_id = defaults.next_uuid().to_string();
-        let mut record = json!({
-            "type": "message",
-            "id": message_id,
-            "timestamp": fmt_iso(timestamp),
-            "message": {
-                "role": droid_role(&rest_message),
-                "content": claude_content_blocks(&rest_message),
-            },
-        });
-        if let Some(parent_id) = &parent_id {
-            record
-                .as_object_mut()
-                .expect("JSON object")
-                .insert("parentId".to_owned(), json!(parent_id));
+        for rest_message in
+            split_assistant_tool_results(message.role, rest, message.timestamp.clone())
+        {
+            let message_id = defaults.next_uuid().to_string();
+            let mut record = json!({
+                "type": "message",
+                "id": message_id,
+                "timestamp": fmt_iso(timestamp),
+                "message": {
+                    "role": droid_role(&rest_message),
+                    "content": claude_content_blocks(&rest_message),
+                },
+            });
+            if let Some(parent_id) = &parent_id {
+                record
+                    .as_object_mut()
+                    .expect("JSON object")
+                    .insert("parentId".to_owned(), json!(parent_id));
+            }
+            records.push(record);
+            parent_id = Some(message_id);
         }
-        records.push(record);
-        parent_id = Some(message_id);
     }
     records
 }
@@ -1136,53 +1183,56 @@ fn emit_claude<D: EmitDefaults>(
         if rest.is_empty() {
             continue;
         }
-        let rest_message = Message::from_parts(message.role, rest, message.timestamp.clone());
-        let message_uuid = defaults.next_uuid().to_string();
-        let record_type = claude_record_type(&rest_message);
-        let mut record = json!({
-            "parentUuid": parent_uuid,
-            "isSidechain": false,
-            "userType": "external",
-            "cwd": cwd,
-            "sessionId": session_id,
-            "version": CLAUDE_VERSION,
-            "gitBranch": "",
-            "type": record_type,
-            "uuid": message_uuid,
-            "timestamp": fmt_iso(timestamp),
-        });
-        let object = record.as_object_mut().expect("JSON object");
-        if record_type == "user" {
-            if rest_message.role == Role::User {
-                last_user_text = rest_message.text.clone();
-            }
-            object.insert(
-                "message".to_owned(),
-                json!({ "role": "user", "content": claude_user_content(&rest_message) }),
-            );
-            object.insert("permissionMode".to_owned(), json!("default"));
-        } else {
-            let mut assistant = json!({
-                "model": model,
-                "id": format!("msg_converted_{}", defaults.next_uuid().simple()),
-                "type": "message",
-                "role": "assistant",
-                "content": claude_content_blocks(&rest_message),
-                "stop_reason": claude_stop_reason(&rest_message),
-                "stop_sequence": null,
-                "usage": { "input_tokens": 0, "output_tokens": 0 },
+        for rest_message in
+            split_assistant_tool_results(message.role, rest, message.timestamp.clone())
+        {
+            let message_uuid = defaults.next_uuid().to_string();
+            let record_type = claude_record_type(&rest_message);
+            let mut record = json!({
+                "parentUuid": parent_uuid,
+                "isSidechain": false,
+                "userType": "external",
+                "cwd": cwd,
+                "sessionId": session_id,
+                "version": CLAUDE_VERSION,
+                "gitBranch": "",
+                "type": record_type,
+                "uuid": message_uuid,
+                "timestamp": fmt_iso(timestamp),
             });
-            if let Some(level) = session.hints.thinking_level {
-                object.insert("effort".to_owned(), json!(level.as_str()));
-                assistant
-                    .as_object_mut()
-                    .expect("JSON object")
-                    .insert("effort".to_owned(), json!(level.as_str()));
+            let object = record.as_object_mut().expect("JSON object");
+            if record_type == "user" {
+                if rest_message.role == Role::User {
+                    last_user_text = rest_message.text.clone();
+                }
+                object.insert(
+                    "message".to_owned(),
+                    json!({ "role": "user", "content": claude_user_content(&rest_message) }),
+                );
+                object.insert("permissionMode".to_owned(), json!("default"));
+            } else {
+                let mut assistant = json!({
+                    "model": model,
+                    "id": format!("msg_converted_{}", defaults.next_uuid().simple()),
+                    "type": "message",
+                    "role": "assistant",
+                    "content": claude_content_blocks(&rest_message),
+                    "stop_reason": claude_stop_reason(&rest_message),
+                    "stop_sequence": null,
+                    "usage": { "input_tokens": 0, "output_tokens": 0 },
+                });
+                if let Some(level) = session.hints.thinking_level {
+                    object.insert("effort".to_owned(), json!(level.as_str()));
+                    assistant
+                        .as_object_mut()
+                        .expect("JSON object")
+                        .insert("effort".to_owned(), json!(level.as_str()));
+                }
+                object.insert("message".to_owned(), assistant);
             }
-            object.insert("message".to_owned(), assistant);
+            records.push(record);
+            parent_uuid = Some(message_uuid);
         }
-        records.push(record);
-        parent_uuid = Some(message_uuid);
     }
     if let Some(leaf_uuid) = parent_uuid {
         records.push(json!({
@@ -3056,28 +3106,120 @@ mod tests {
                 })
         );
 
-        let pi = emit_with_defaults(
-            &session,
-            TargetTool::Pi,
-            &EmitContext::new(home).with_session_id("pi-tool-result"),
-            &mut FixedDefaults::new(),
-        )
-        .unwrap();
-        let pi_messages: Vec<Value> = read_jsonl(&pi.path)
-            .into_iter()
-            .filter(|record| record.get("type").and_then(Value::as_str) == Some("message"))
-            .collect();
-        assert_eq!(pi_messages[0]["message"]["role"], "user");
-        assert!(
-            pi_messages[0]["message"]["content"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(
-                    |block| block.get("type").and_then(Value::as_str) == Some("tool_result")
-                        && block.get("toolCallId").and_then(Value::as_str) == Some("call-1")
-                )
-        );
+        for (target, sid) in [
+            (TargetTool::Pi, "pi-tool-result"),
+            (TargetTool::Omp, "omp-tool-result"),
+        ] {
+            let emitted = emit_with_defaults(
+                &session,
+                target,
+                &EmitContext::new(home).with_session_id(sid),
+                &mut FixedDefaults::new(),
+            )
+            .unwrap();
+            let msgs: Vec<Value> = read_jsonl(&emitted.path)
+                .into_iter()
+                .filter(|record| record.get("type").and_then(Value::as_str) == Some("message"))
+                .collect();
+            assert_eq!(msgs.len(), 5, "{target} should split user tool results");
+            assert_eq!(msgs[0]["message"]["role"], "user");
+            assert_eq!(msgs[1]["message"]["role"], "toolResult");
+            assert_eq!(msgs[1]["message"]["toolCallId"], "call-1");
+            assert_eq!(msgs[2]["message"]["role"], "user");
+            assert_eq!(msgs[3]["message"]["role"], "toolResult");
+            assert_eq!(msgs[3]["message"]["toolCallId"], "call-2");
+            assert_eq!(msgs[4]["message"]["role"], "assistant");
+            assert!(msgs.iter().all(|record| {
+                record["message"]["role"].as_str() == Some("toolResult")
+                    || record["message"]["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .all(|block| {
+                            block.get("type").and_then(Value::as_str) != Some("tool_result")
+                        })
+            }));
+        }
+    }
+
+    #[test]
+    fn codex_doctor_parser_accepts_custom_provider_and_unrelated_check_failure() {
+        let report = json!({
+            "overallStatus": "fail",
+            "checks": {
+                "auth.credentials": { "status": "fail" },
+                "config.load": {
+                    "status": "ok",
+                    "details": {
+                        "model provider": "custom-proxy",
+                        "model": "custom-model"
+                    }
+                }
+            }
+        });
+        let stdout = serde_json::to_vec(&report).unwrap();
+        let runtime = parse_codex_doctor_runtime(&stdout, b"", false).unwrap();
+        assert_eq!(runtime.provider, "custom-proxy");
+        assert_eq!(runtime.model, "custom-model");
+    }
+
+    #[test]
+    fn claude_and_droid_split_stray_tool_results_out_of_assistant() {
+        let temporary = TempDir::new().unwrap();
+        let home = temporary.path();
+        let mut session = fixture(home);
+        session.messages = vec![
+            Message::plain(Role::User, "run tool", Some("2026-07-30T10:11:12.000Z".to_owned())),
+            Message::from_parts(
+                Role::Assistant,
+                vec![
+                    ContentPart::ToolUse {
+                        id: "call-1".to_owned(),
+                        name: "Read".to_owned(),
+                        input: json!({"path": "a.rs"}),
+                    },
+                    ContentPart::ToolResult {
+                        tool_use_id: "call-1".to_owned(),
+                        content: "ok".to_owned(),
+                        is_error: false,
+                    },
+                    ContentPart::Text("done".to_owned()),
+                ],
+                Some("2026-07-30T10:11:13.000Z".to_owned()),
+            ),
+        ];
+        for (target, sid) in [(TargetTool::Claude, "cl-split"), (TargetTool::Droid, "dr-split")] {
+            let emitted = emit_with_defaults(
+                &session,
+                target,
+                &EmitContext::new(home).with_session_id(sid),
+                &mut FixedDefaults::new(),
+            )
+            .unwrap();
+            let records = read_jsonl(&emitted.path);
+            let mut tr_in_user = 0;
+            let mut tr_in_assistant = 0;
+            for record in records {
+                let Some(msg) = record.get("message") else { continue };
+                let role = msg.get("role").and_then(Value::as_str);
+                for block in msg
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        if role == Some("assistant") {
+                            tr_in_assistant += 1;
+                        } else {
+                            tr_in_user += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(tr_in_assistant, 0, "{target} emitted tool_result in assistant");
+            assert_eq!(tr_in_user, 1, "{target} lost tool_result");
+        }
     }
 
     #[test]

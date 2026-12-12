@@ -6,18 +6,20 @@
 //! legacy v1 entries are migrated to a linear tree before active-branch
 //! resolution; the latest compaction bounds projected user/assistant text.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::domain::{Message, Session, SourceTool};
+use crate::domain::{ContentPart, Message, Session, SourceTool};
 use crate::formats::tree::TreeNode;
 use crate::formats::{
-    compaction_note, hints_from_tree_records, normalize, read_jsonl_values, summarize_messages,
-    tree,
+    base64_encode, compaction_note, hints_from_tree_records, normalize, read_jsonl_values,
+    summarize_messages, tree,
 };
+use crate::fs::{open_directory_under_root, open_regular_file_at};
 
 /// Why an OMP session file is unloadable, surfaced through `parse`'s
 /// `anyhow::Result` (downcastable via `error.downcast_ref::<OmpParseError>()`)
@@ -166,6 +168,8 @@ pub fn parse(path: &Path) -> Result<Session> {
             short_summary: object.get("shortSummary").and_then(Value::as_str),
             first_kept_entry_id: object.get("firstKeptEntryId").and_then(Value::as_str),
             retained_tail: object.get("retainedTail"),
+            target_id: object.get("targetId").and_then(Value::as_str),
+            replacement: object.get("replacement"),
         });
     }
 
@@ -174,6 +178,7 @@ pub fn parse(path: &Path) -> Result<Session> {
     let mut hints = hints_from_tree_records(&values, &path_ids);
     hints.session_kind = session_kind;
     let mut messages: Vec<Message> = tree::project_native_messages(&active_path);
+    resolve_blob_images(path, &mut messages);
     if let Some(note) = compaction_note(hints.compaction_summary.as_deref()) {
         messages.insert(0, note);
     }
@@ -228,6 +233,62 @@ fn message_payload(object: &Map<String, Value>) -> (Option<&str>, Option<&Value>
     let role = message_obj.get("role").and_then(Value::as_str);
     let content = message_obj.get("content");
     (role, content)
+}
+
+/// Resolve OMP 19.x content-addressed image references (`blob:sha256:<hex>`)
+/// against `<omp-agent-dir>/blobs/<hex>`, inlining standard base64 so foreign
+/// emitters receive real image bytes. Missing or invalid blobs degrade to a
+/// note rather than emitting broken base64 or crashing target writers.
+fn resolve_blob_images(session_path: &Path, messages: &mut [Message]) {
+    let blobs_dir = omp_blobs_dir(session_path);
+    for message in messages {
+        let mut changed = false;
+        for part in &mut message.parts {
+            let ContentPart::Image { mime_type, data } = part else {
+                continue;
+            };
+            let Some(hex) = data.strip_prefix("blob:sha256:") else {
+                continue;
+            };
+            changed = true;
+            if let Some(encoded) = blobs_dir
+                .as_deref()
+                .and_then(|dir| read_blob_base64(dir, hex))
+            {
+                *data = encoded;
+            } else {
+                let mime = mime_type.as_deref().unwrap_or("image");
+                *part = ContentPart::Note {
+                    kind: "missing_image_blob".to_owned(),
+                    text: format!("{data} ({mime})"),
+                };
+            }
+        }
+        if changed {
+            message.text = crate::domain::joined_text(&message.parts);
+        }
+    }
+}
+
+fn omp_blobs_dir(session_path: &Path) -> Option<PathBuf> {
+    // Session path shape: <omp-agent-dir>/sessions/<encoded-cwd>/<session>.jsonl
+    let sessions_dir = session_path.parent()?.parent()?;
+    if sessions_dir.file_name().and_then(|name| name.to_str()) == Some("sessions") {
+        Some(sessions_dir.parent()?.join("blobs"))
+    } else {
+        None
+    }
+}
+
+fn read_blob_base64(blobs_dir: &Path, hex: &str) -> Option<String> {
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let dir = open_directory_under_root(blobs_dir, blobs_dir).ok()?;
+    let (mut file, _) = open_regular_file_at(&dir, hex)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(base64_encode(&bytes))
 }
 
 /// File mtime as a POSIX epoch second, when statable.
@@ -729,5 +790,45 @@ mod tests {
             OmpDirKind::Absolute
         );
         assert_eq!(classify_omp_dir("random"), OmpDirKind::Unknown);
+    }
+
+    #[test]
+    fn resolves_blob_sha256_images_and_degrades_missing_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs_dir = dir.path().join("blobs");
+        let sess_dir = dir.path().join("sessions").join("-workspace-project");
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let existing_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let missing_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        std::fs::write(blobs_dir.join(existing_hash), b"webp-bytes").unwrap();
+        let path = sess_dir.join("2026-12-11T00-00-00-000Z_s1.jsonl");
+        let content = format!(
+            concat!(
+                r#"{{"type":"session","version":3,"id":"s1","timestamp":"2026-12-11T00:00:00Z","cwd":"/workspace/project"}}"#,
+                "\n",
+                r#"{{"type":"message","id":"m1","parentId":null,"timestamp":"2026-12-11T00:00:01Z","message":{{"role":"user","content":[{{"type":"text","text":"look"}},{{"type":"image","data":"blob:sha256:{existing}","mimeType":"image/webp"}},{{"type":"image","data":"blob:sha256:{missing}","mimeType":"image/png"}}]}}}}"#,
+                "\n"
+            ),
+            existing = existing_hash,
+            missing = missing_hash,
+        );
+        std::fs::write(&path, content).unwrap();
+        let session = parse(&path).unwrap();
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(
+            session.messages[0].parts,
+            vec![
+                ContentPart::Text("look".to_owned()),
+                ContentPart::Image {
+                    mime_type: Some("image/webp".to_owned()),
+                    data: base64_encode(b"webp-bytes"),
+                },
+                ContentPart::Note {
+                    kind: "missing_image_blob".to_owned(),
+                    text: format!("blob:sha256:{missing_hash} (image/png)"),
+                },
+            ]
+        );
     }
 }
