@@ -3909,7 +3909,9 @@ fn execute_switch_model_plan(
                         break;
                     }
                 }
-                plain_before_cmd = last_plain;
+                if agent.agent != "opencode" {
+                    plain_before_cmd = last_plain;
+                }
                 if !confirmed {
                     return Err(unconfirmed_error(
                         agent,
@@ -4055,46 +4057,40 @@ fn execute_switch_model_plan(
                         commands_sent
                     );
                 } else {
-                    let initial_check = confirm_switch_on_screen(
-                        "opencode",
-                        &plain_before_cmd,
-                        &plain_before_cmd,
-                        target,
-                    );
-                    let mut confirmed = initial_check.confirmed;
-                    let mut last_observed = initial_check.observed;
+                    let mut confirmed = false;
+                    let mut last_observed = "no status change".to_owned();
                     let mut last_plain = plain_before_cmd.clone();
-                    if !confirmed {
-                        for _ in 0..PICKER_CONFIRM_POLL_ATTEMPTS {
+                    for attempt in 0..=PICKER_CONFIRM_POLL_ATTEMPTS {
+                        if attempt > 0 {
                             sleep_ms(COMMAND_SETTLE_DELAY_MS);
-                            let after = capture().with_context(|| {
-                                format!(
-                                    "confirming opencode model in pane {} after sending {:?}",
-                                    agent.pane, commands_sent
-                                )
-                            })?;
-                            let plain_after = strip_ansi_escapes(&after);
-                            if let Some(err_line) =
-                                detect_new_switch_error(&plain_before_cmd, &plain_after)
-                            {
-                                bail!(
-                                    "model switch rejected by opencode in pane {}: {}",
-                                    agent.pane,
-                                    err_line
-                                );
-                            }
-                            let check = confirm_switch_on_screen(
-                                "opencode",
-                                &plain_before_cmd,
-                                &plain_after,
-                                target,
+                        }
+                        let after = capture().with_context(|| {
+                            format!(
+                                "confirming opencode model in pane {} after sending {:?}",
+                                agent.pane, commands_sent
+                            )
+                        })?;
+                        let plain_after = strip_ansi_escapes(&after);
+                        if let Some(err_line) =
+                            detect_new_switch_error(&plain_before_cmd, &plain_after)
+                        {
+                            bail!(
+                                "model switch rejected by opencode in pane {}: {}",
+                                agent.pane,
+                                err_line
                             );
-                            last_observed = check.observed;
-                            last_plain = plain_after;
-                            if check.confirmed {
-                                confirmed = true;
-                                break;
-                            }
+                        }
+                        let check = confirm_switch_on_screen(
+                            "opencode",
+                            &plain_before_cmd,
+                            &plain_after,
+                            target,
+                        );
+                        last_observed = check.observed;
+                        last_plain = plain_after;
+                        if check.confirmed {
+                            confirmed = true;
+                            break;
                         }
                     }
                     plain_before_cmd = last_plain;
@@ -10586,6 +10582,46 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
                 let err = result.unwrap_err();
                 assert!(
                     err.to_string().contains("effort sub-picker did not appear"),
+                    "screen={post_screen:?} got: {err}"
+                );
+            }
+        }
+
+        let oclo_no_effort = resolve_switch_plan_with_entry(
+            "opencode",
+            Some("opencode/claude-opus-4-5"),
+            None,
+            Some(&oclo_entry),
+        )
+        .unwrap();
+        for (post_screen, expect_ok) in [
+            ("   ┃  Build · GLM-5-Flash CLIProxyAPI\nopencode prompt >", false),
+            ("   ┃  Build · Claude Opus 4.5 OpenCode\nopencode prompt >", true),
+        ] {
+            let mut oc_calls = 0usize;
+            let result = execute_switch_model_plan(
+                &oclo,
+                &oclo_no_effort,
+                || {
+                    oc_calls += 1;
+                    match oc_calls {
+                        1 => Ok("   ┃  Build · Claude Opus 4.5 OpenCode\nopencode prompt >".to_owned()),
+                        2 => Ok("Models\nConnect provider ctrl+a  Favorite ctrl+f".to_owned()),
+                        3 => Ok("Select model   esc\nClaude Opus 4.5\n● Claude Opus 4.5 OpenCode\nConnect provider ctrl+a  Favorite ctrl+f".to_owned()),
+                        _ => Ok(post_screen.to_owned()),
+                    }
+                },
+                |_| Ok(()),
+                |_| Ok(()),
+                |_| Ok(()),
+                |_| {},
+            );
+            if expect_ok {
+                assert_eq!(result.unwrap(), vec!["/models", "Claude Opus 4.5", "C-m"]);
+            } else {
+                let err = result.unwrap_err();
+                assert!(
+                    err.to_string().contains("unconfirmed"),
                     "screen={post_screen:?} got: {err}"
                 );
             }
