@@ -1986,10 +1986,21 @@ END {
   }
   for (pid in keep) print pid
 }')
+pid_cwd() {
+  if [ -d "/proc/$$" ]; then
+    readlink "/proc/$1/cwd" 2>/dev/null
+  elif [ -x /usr/sbin/lsof ]; then
+    _lsof_out=$(/usr/sbin/lsof -a -d cwd -p "$1" -Fn 2>/dev/null) || return 1
+    printf '%s\n' "$_lsof_out" | awk '/^n.+/ { print substr($0, 2); exit }'
+  else
+    return 1
+  fi
+}
 printf '%s\n' 'CWDS'
 printf '%s\n' "$TREE_PIDS" | while read -r pid; do
   [ -n "$pid" ] || continue
-  cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null) || continue
+  cwd=$(pid_cwd "$pid") || continue
+  [ -n "$cwd" ] || continue
   printf '%s\t%s\n' "$pid" "$cwd"
 done
 tmux list-panes -a -F '#{pane_id}' 2>/dev/null | while read -r pane; do
@@ -2004,7 +2015,7 @@ if [ "$MODE" = status ] || [ "$MODE" = diff ]; then
     tmux list-panes -a -F '#{pane_current_path}' 2>/dev/null || true
     printf '%s\n' "$TREE_PIDS" | while read -r pid; do
       [ -n "$pid" ] || continue
-      readlink "/proc/$pid/cwd" 2>/dev/null || true
+      pid_cwd "$pid" || true
     done
   } | awk 'NF && !seen[$0]++' | while IFS= read -r cwd; do
     case $cwd in
@@ -2206,6 +2217,52 @@ fn capture_pane(pane_id: &str) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
+const MAX_LSOF_CWD_BYTES: u64 = 16 * 1024;
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_lsof_cwd_output(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        line.strip_prefix('n')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn process_cwd(pid: i32) -> Option<String> {
+    use std::io::Read;
+
+    if pid <= 0 {
+        return None;
+    }
+    let mut child = Command::new("/usr/sbin/lsof")
+        .args(["-a", "-d", "cwd", "-p", &pid.to_string(), "-Fn"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut buf = Vec::new();
+    let read_result = child
+        .stdout
+        .take()
+        .map(|stdout| stdout.take(MAX_LSOF_CWD_BYTES + 1).read_to_end(&mut buf));
+    if buf.len() as u64 > MAX_LSOF_CWD_BYTES {
+        let _ = child.kill();
+    }
+    let status = child.wait().ok()?;
+    if !matches!(read_result, Some(Ok(_)))
+        || !status.success()
+        || buf.len() as u64 > MAX_LSOF_CWD_BYTES
+    {
+        return None;
+    }
+    let output = std::str::from_utf8(&buf).ok()?;
+    parse_lsof_cwd_output(output)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn process_cwd(pid: i32) -> Option<String> {
     fs::read_link(format!("/proc/{pid}/cwd"))
         .ok()
@@ -5331,6 +5388,25 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
         )
         .unwrap_err();
         assert!(err.to_string().contains("web-only"));
+    }
+
+    #[test]
+    fn parse_lsof_cwd_output_handles_valid_empty_multiline_and_spaces() {
+        assert_eq!(
+            parse_lsof_cwd_output("p1234\nfcwd\nn/Users/demo/project\n"),
+            Some("/Users/demo/project".to_owned())
+        );
+        assert_eq!(parse_lsof_cwd_output(""), None);
+        assert_eq!(parse_lsof_cwd_output("p1234\nfcwd\n"), None);
+        assert_eq!(parse_lsof_cwd_output("p1234\nfcwd\nn\n"), None);
+        assert_eq!(
+            parse_lsof_cwd_output("p1234\nfcwd\nn\np5678\nfcwd\nn/first/dir\nn/second/dir\n"),
+            Some("/first/dir".to_owned())
+        );
+        assert_eq!(
+            parse_lsof_cwd_output("p42\nfcwd\nn/Users/demo/My Project Dir/sub folder\n"),
+            Some("/Users/demo/My Project Dir/sub folder".to_owned())
+        );
     }
 
     static MEMORY_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());

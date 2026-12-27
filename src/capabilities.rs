@@ -987,15 +987,14 @@ struct CodexConfigSummary {
 }
 
 fn resolve_codex_catalog_path(raw: &str, home: &Path, codex_dir: &Path) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        home.join(rest)
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        return home.join(rest);
+    }
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        path
     } else {
-        let path = PathBuf::from(raw);
-        if path.is_absolute() {
-            path
-        } else {
-            codex_dir.join(path)
-        }
+        codex_dir.join(path)
     }
 }
 
@@ -1778,5 +1777,27 @@ mod tests {
         );
         assert_eq!(droid_catalog.models[1].id, "opus-5");
         assert!(!droid_catalog.models[1].is_default);
+    }
+
+    #[test]
+    fn resolve_codex_catalog_path_expands_unix_and_windows_tilde_prefixes() {
+        let home = Path::new("fixture-home");
+        let codex_dir = Path::new("fixture-home/.codex");
+        assert_eq!(
+            resolve_codex_catalog_path("~/custom.json", home, codex_dir),
+            home.join("custom.json")
+        );
+        assert_eq!(
+            resolve_codex_catalog_path(r"~\custom.json", home, codex_dir),
+            home.join("custom.json")
+        );
+        assert_eq!(
+            resolve_codex_catalog_path(r"~\models\custom.json", home, codex_dir),
+            home.join(r"models\custom.json")
+        );
+        assert_eq!(
+            resolve_codex_catalog_path("relative.json", home, codex_dir),
+            codex_dir.join("relative.json")
+        );
     }
 }

@@ -1639,21 +1639,35 @@ fn resolve_program(program: &OsStr) -> Option<PathBuf> {
         return executable_file(path).then(|| path.to_path_buf());
     }
     let search = env::var_os("PATH")?;
-    for directory in env::split_paths(&search) {
+    #[cfg(windows)]
+    let pathext = env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(".COM;.EXE;.BAT;.CMD"));
+    #[cfg(windows)]
+    let pathext = Some(pathext.as_os_str());
+    #[cfg(not(windows))]
+    let pathext = None;
+    resolve_program_in(program, &search, pathext)
+}
+
+fn resolve_program_in(program: &OsStr, search: &OsStr, pathext: Option<&OsStr>) -> Option<PathBuf> {
+    for directory in env::split_paths(search) {
         let candidate = directory.join(program);
         if executable_file(&candidate) {
             return Some(candidate);
         }
-        #[cfg(windows)]
-        {
-            let extensions =
-                env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(".EXE;.CMD;.BAT;.COM"));
-            for extension in extensions.to_string_lossy().split(';') {
-                let candidate =
-                    directory.join(format!("{}{}", program.to_string_lossy(), extension));
-                if executable_file(&candidate) {
-                    return Some(candidate);
-                }
+        let Some(extensions) = pathext else {
+            continue;
+        };
+        if candidate.extension().is_some() {
+            continue;
+        }
+        for extension in extensions.to_string_lossy().split(';') {
+            let extension = extension.trim_start_matches('.');
+            if extension.is_empty() {
+                continue;
+            }
+            let extended = candidate.with_extension(extension);
+            if executable_file(&extended) {
+                return Some(extended);
             }
         }
     }
@@ -2970,5 +2984,37 @@ mod tests {
             SourceTool::Dsh,
             Path::new("--workspace-demo--/session.v4.jsonl.zstd")
         ));
+    }
+
+    #[test]
+    fn resolve_program_in_does_not_double_append_windows_pathext() {
+        let temporary = tempdir().unwrap();
+        let dir = temporary.path();
+        let double_ext = dir.join("tool.exe.EXE");
+        let single_ext = dir.join("tool.EXE");
+        let exact = dir.join("exact.exe");
+        fs::write(&double_ext, b"").unwrap();
+        fs::write(&single_ext, b"").unwrap();
+        fs::write(&exact, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for file in [&double_ext, &single_ext, &exact] {
+                fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let pathext = Some(OsStr::new(".EXE;.CMD;"));
+        assert_eq!(
+            resolve_program_in(OsStr::new("tool.exe"), dir.as_os_str(), pathext),
+            None
+        );
+        assert_eq!(
+            resolve_program_in(OsStr::new("tool"), dir.as_os_str(), pathext),
+            Some(single_ext)
+        );
+        assert_eq!(
+            resolve_program_in(OsStr::new("exact.exe"), dir.as_os_str(), pathext),
+            Some(exact)
+        );
     }
 }
