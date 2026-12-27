@@ -1688,6 +1688,7 @@ fn detect_populated_prompt_draft(agent: &str, screen: &str) -> Option<String> {
                 saw_bottom_rule = true;
             }
             PromptLineMatch::HorizontalRule => {
+                pending_lines.clear();
                 saw_bottom_rule = true;
             }
             PromptLineMatch::NoMatch => {
@@ -10625,6 +10626,63 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
                     "screen={post_screen:?} got: {err}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn horizontal_rule_clears_footer_banner_below_prompt() {
+        let agyo_idle = concat!(
+            "─────────────────────────────────────────────────────────\n",
+            ">\n",
+            "─────────────────────────────────────────────────────────\n",
+            "  ● Swarm(A…)  home-p0-hardeni… · 552 posts · alt+s board\n",
+            "─────────────────────────────────────────────────────────\n",
+            "esc to cancel                   auto · Gemini Neon · high\n",
+        );
+        assert_eq!(detect_populated_prompt_draft("antigravity", agyo_idle), None);
+
+        let agyo_draft = concat!(
+            "─────────────────────────────────────────────────────────\n",
+            "> hello\n",
+            "─────────────────────────────────────────────────────────\n",
+            "  ● Swarm(A…)  home-p0-hardeni… · 552 posts · alt+s board\n",
+            "─────────────────────────────────────────────────────────\n",
+            "esc to cancel                   auto · Gemini Neon · high\n",
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("antigravity", agyo_draft),
+            Some("hello".to_owned())
+        );
+
+        let agyo_multiline_draft = concat!(
+            "─────────────────────────────────────────────────────────\n",
+            ">\n",
+            "  second draft line\n",
+            "─────────────────────────────────────────────────────────\n",
+            "  ● Swarm(A…)  home-p0-hardeni… · 552 posts · alt+s board\n",
+            "─────────────────────────────────────────────────────────\n",
+            "esc to cancel                   auto · Gemini Neon · high\n",
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("antigravity", agyo_multiline_draft),
+            Some("second draft line".to_owned())
+        );
+
+        for (agent, prompt, draft_line) in [
+            ("claude", "❯", "❯ real claude draft"),
+            ("codex", "›", "› real codex draft"),
+        ] {
+            let idle = format!(
+                "────────────────────────────────────────\n{prompt}\n────────────────────────────────────────\n  status banner line\n────────────────────────────────────────\n"
+            );
+            assert_eq!(detect_populated_prompt_draft(agent, &idle), None);
+            let with_draft = format!(
+                "────────────────────────────────────────\n{draft_line}\n────────────────────────────────────────\n  status banner line\n────────────────────────────────────────\n"
+            );
+            assert_eq!(
+                detect_populated_prompt_draft(agent, &with_draft),
+                Some(draft_line[prompt.len()..].trim().to_owned())
+            );
         }
     }
 
