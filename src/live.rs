@@ -365,6 +365,27 @@ const FOLLOWUP_COMMAND_DELAY_MS: u64 = 300;
 const COMMAND_SUBMIT_DELAY_MS: u64 = 200;
 const OMP_CYCLE_DELAY_MS: u64 = 300;
 const OMP_MAX_CYCLE_PRESSES: usize = 8;
+const OMP_STATUS_SCAN_LINES: usize = 4;
+const PROMPT_SCAN_LINES: usize = 10;
+const SWITCH_LOCK_WAIT_MS: u64 = 5000;
+const SWITCH_LOCK_POLL_MS: u64 = 50;
+const OMP_EFFORT_GLYPHS: &[char] = &['⦸', '⟳', '○', '◔', '◒', '◑', '◕', '●'];
+const MODEL_PICKER_MARKERS: &[&str] = &[
+    "select model",
+    "switch model",
+    "enter to select",
+    "enter select",
+    "esc to cancel",
+    "esc to close",
+    "esc cancel",
+    "esc back",
+    "search models",
+    "type search",
+    "type to filter",
+    "models matching",
+    "connect provider",
+    "favorite ctrl+f",
+];
 
 fn omp_thinking_glyph(level: &str) -> Result<char> {
     match level.to_ascii_lowercase().as_str() {
@@ -595,24 +616,39 @@ fn is_model_picker_open(screen: &str) -> bool {
         return true;
     }
     let lowered = tail.to_ascii_lowercase();
-    [
-        "select model",
-        "switch model",
-        "enter to select",
-        "enter select",
-        "esc to cancel",
-        "esc to close",
-        "esc cancel",
-        "esc back",
-        "search models",
-        "type search",
-        "type to filter",
-        "models matching",
-        "connect provider",
-        "favorite ctrl+f",
-    ]
-    .iter()
-    .any(|marker| lowered.contains(marker))
+    MODEL_PICKER_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
+}
+
+fn is_explicit_picker_screen(screen: &str) -> bool {
+    let tail = last_nonempty(screen, STRUCT_LINES);
+    if tail.contains('⎋') {
+        return true;
+    }
+    let lowered = tail.to_ascii_lowercase();
+    if MODEL_PICKER_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
+    {
+        return true;
+    }
+    tail.lines()
+        .filter(|line| line.trim_start().starts_with("❯ "))
+        .count()
+        >= 2
+}
+
+fn has_non_prompt_picker_indicator(screen: &str) -> bool {
+    if is_explicit_picker_screen(screen) {
+        return true;
+    }
+    let tail = last_nonempty(screen, STRUCT_LINES);
+    tail.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix("❯ ")
+            .is_some_and(|rest| !is_prompt_placeholder(rest))
+    })
 }
 
 fn is_opencode_effort_picker_open(screen: &str) -> bool {
@@ -647,15 +683,555 @@ fn is_opencode_effort_picker_open(screen: &str) -> bool {
     has_default && level_count >= 2
 }
 
-fn screen_has_omp_glyph(screen: &str, glyph: char) -> bool {
-    last_nonempty_lines(screen, 4).into_iter().any(|line| {
-        line.contains(glyph)
-            && (line.contains('π')
-                || line.contains('📁')
-                || line.contains('🗑')
-                || line.contains('%')
-                || line.contains('>'))
-    })
+fn effort_glyph_from_model_segment(segment: &str) -> Option<(char, &str)> {
+    let trimmed = segment.trim();
+    let mut tokens = trimmed.split_whitespace();
+    let glyph_token = tokens.next()?;
+    let mut chars = glyph_token.chars();
+    let glyph = chars.next()?;
+    if chars.next().is_some() || !OMP_EFFORT_GLYPHS.contains(&glyph) {
+        return None;
+    }
+    let model = tokens.next()?;
+    let rest_after_glyph = &trimmed[glyph_token.len()..];
+    let model_end = rest_after_glyph.find(model)? + model.len();
+    Some((glyph, rest_after_glyph[model_end..].trim()))
+}
+
+fn is_compact_omp_timer(token: &str) -> bool {
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_digit()
+        && chars.all(|ch| ch.is_ascii_digit() || matches!(ch, 'h' | 'm' | 's' | ':' | '.'))
+}
+
+fn parse_omp_status_line_line(line: &str) -> Option<char> {
+    let trimmed = line.trim();
+    let after_pi = trimmed.strip_prefix('π')?;
+    if !after_pi.starts_with(|ch: char| ch.is_whitespace() || ch == '>') {
+        return None;
+    }
+    let mut parts = after_pi.split('>');
+    let first = parts.next()?.trim();
+    let second = parts.next()?.trim();
+    let third = parts.next();
+    if let Some((glyph, _)) = effort_glyph_from_model_segment(first) {
+        if third.is_some() || second.contains('📁') {
+            return Some(glyph);
+        }
+        return None;
+    }
+    if !(first.is_empty() || is_compact_omp_timer(first)) {
+        return None;
+    }
+    let (glyph, after_model) = effort_glyph_from_model_segment(second)?;
+    if third.is_some() || after_model.contains('📁') {
+        return Some(glyph);
+    }
+    None
+}
+
+fn parse_omp_status_line_effort(screen: &str) -> Option<char> {
+    for line in last_nonempty_lines(screen, OMP_STATUS_SCAN_LINES)
+        .into_iter()
+        .rev()
+    {
+        if line.trim_start().starts_with("╰─") {
+            return None;
+        }
+        if let Some(glyph) = parse_omp_status_line_line(&line) {
+            return Some(glyph);
+        }
+    }
+    None
+}
+
+enum PromptLineMatch<'a> {
+    Prompt(&'a str),
+    TopBorder,
+    BottomBorder,
+    HorizontalRule,
+    NoMatch,
+}
+
+fn is_box_rule_chars(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|ch| ch.is_whitespace() || is_box_char(ch))
+}
+
+fn strip_spaced_prompt_prefix(line: &str, prefix: char) -> Option<&str> {
+    let rest = line.trim_start().strip_prefix(prefix)?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn match_prompt_line<'a>(agent: &str, line: &'a str) -> PromptLineMatch<'a> {
+    let trimmed_start = line.trim_start();
+    let trimmed = trimmed_start.trim_end();
+    match agent {
+        "omp" | "pi" | "rpi" => {
+            if trimmed_start.starts_with('╭') {
+                return PromptLineMatch::TopBorder;
+            }
+            if let Some(rest) = trimmed_start.strip_prefix("╰─") {
+                let inner = rest.trim();
+                if inner.is_empty() {
+                    return PromptLineMatch::Prompt("");
+                }
+                if !is_box_rule_chars(inner) {
+                    return PromptLineMatch::Prompt(inner);
+                }
+                if rest.starts_with(char::is_whitespace) {
+                    return PromptLineMatch::Prompt("");
+                }
+                return PromptLineMatch::BottomBorder;
+            }
+            if trimmed.starts_with('╰') && is_box_rule_chars(trimmed) {
+                return PromptLineMatch::BottomBorder;
+            }
+            if trimmed.starts_with(['─', '━', '═']) && is_box_rule_chars(trimmed) {
+                return PromptLineMatch::HorizontalRule;
+            }
+            PromptLineMatch::NoMatch
+        }
+        "agent" => {
+            if trimmed.starts_with(['─', '━', '═']) && is_box_rule_chars(trimmed) {
+                return PromptLineMatch::HorizontalRule;
+            }
+            match strip_spaced_prompt_prefix(line, '→') {
+                Some(rest) => PromptLineMatch::Prompt(rest.trim()),
+                None => PromptLineMatch::NoMatch,
+            }
+        }
+        "claude" | "codex" | "antigravity" | "droid" | "grok" | "opencode" => {
+            if trimmed.starts_with(['─', '━', '═']) && is_box_rule_chars(trimmed) {
+                return PromptLineMatch::HorizontalRule;
+            }
+            match strip_spaced_prompt_prefix(line, '❯')
+                .or_else(|| strip_spaced_prompt_prefix(line, '›'))
+                .or_else(|| strip_spaced_prompt_prefix(line, '>'))
+            {
+                Some(rest) => PromptLineMatch::Prompt(rest.trim()),
+                None => PromptLineMatch::NoMatch,
+            }
+        }
+        _ => PromptLineMatch::NoMatch,
+    }
+}
+
+fn omp_box_row_text(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix('│')?.strip_suffix('│')?;
+    Some(inner.trim())
+}
+
+fn join_draft_lines(head: Option<&str>, pending_reversed: &[String]) -> Option<String> {
+    let mut parts = Vec::with_capacity(pending_reversed.len() + 1);
+    if let Some(first) = head.filter(|text| !text.is_empty() && !is_prompt_placeholder(text)) {
+        parts.push(first);
+    }
+    for line in pending_reversed.iter().rev() {
+        if !line.is_empty() && !is_prompt_placeholder(line) {
+            parts.push(line.as_str());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn is_prompt_placeholder(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    let without_hint = match lower.strip_suffix("ctrl+c to stop") {
+        Some(prefix) => {
+            let before = prefix.trim_end();
+            if matches!(before, "add a follow-up" | "add a followup") {
+                before
+            } else {
+                lower.as_str()
+            }
+        }
+        None => lower.as_str(),
+    };
+    let normalized = without_hint
+        .trim_end_matches(|ch| matches!(ch, '.' | '…'))
+        .trim();
+    matches!(
+        normalized,
+        "" | "type a message"
+            | "type your message"
+            | "ask anything"
+            | "ask a question"
+            | "ask anything, @ to add context, / for commands"
+            | "message"
+            | "send a message"
+            | "write a message"
+            | "enter a message"
+            | "enter prompt"
+            | "add a follow-up"
+            | "add a followup"
+            | "type a message or /help"
+            | "type a prompt"
+            | "what can i help you with?"
+            | "how can i help?"
+    )
+}
+
+fn is_prompt_footer_chrome(line: &str) -> bool {
+    if is_chrome_line(line) || parse_omp_status_line_line(line).is_some() {
+        return true;
+    }
+    let trimmed = line.trim();
+    if trimmed.contains('📁') {
+        return true;
+    }
+    let folded = trimmed.to_ascii_lowercase();
+    folded.contains("for shortcuts")
+        || folded.contains("shift+tab")
+        || folded.contains("esc to ")
+        || folded.contains("ctrl+")
+        || folded.contains("auto-accept")
+        || folded.contains("bypass permissions")
+        || folded.contains("% left")
+        || folded.contains("% context")
+}
+
+fn detect_populated_prompt_draft(agent: &str, screen: &str) -> Option<String> {
+    let is_omp_family = matches!(agent, "omp" | "pi" | "rpi");
+    let mut pending_lines = Vec::new();
+    let mut in_omp_box = false;
+    let mut saw_bottom_rule = false;
+
+    for line in last_nonempty_lines(screen, PROMPT_SCAN_LINES)
+        .into_iter()
+        .rev()
+    {
+        if in_omp_box {
+            if let Some(inner) = omp_box_row_text(&line) {
+                if !inner.is_empty() && !is_prompt_placeholder(inner) {
+                    pending_lines.push(inner.to_owned());
+                }
+                continue;
+            }
+        }
+        match match_prompt_line(agent, &line) {
+            PromptLineMatch::Prompt(draft) => {
+                return join_draft_lines(Some(draft), &pending_lines);
+            }
+            PromptLineMatch::TopBorder => {
+                return if in_omp_box {
+                    join_draft_lines(None, &pending_lines)
+                } else {
+                    None
+                };
+            }
+            PromptLineMatch::BottomBorder => {
+                in_omp_box = true;
+                saw_bottom_rule = true;
+            }
+            PromptLineMatch::HorizontalRule => {
+                saw_bottom_rule = true;
+            }
+            PromptLineMatch::NoMatch => {
+                if pending_lines.is_empty() && !in_omp_box && is_prompt_footer_chrome(&line) {
+                    continue;
+                }
+                let is_indented = line.starts_with(char::is_whitespace);
+                if is_indented || saw_bottom_rule || (is_omp_family && !in_omp_box) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        pending_lines.push(trimmed.to_owned());
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    if in_omp_box {
+        join_draft_lines(None, &pending_lines)
+    } else {
+        None
+    }
+}
+
+struct PaneSwitchLock {
+    #[cfg(unix)]
+    file: fs::File,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl Drop for PaneSwitchLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn pane_switch_lock_path(lock_dir: &std::path::Path, host: &str, pane: &str) -> PathBuf {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(host.len() as u64).to_le_bytes());
+    hasher.update(host.as_bytes());
+    hasher.update(&(pane.len() as u64).to_le_bytes());
+    hasher.update(pane.as_bytes());
+    lock_dir.join(format!("switch-{}.lock", hasher.finalize().to_hex()))
+}
+
+fn ensure_lock_dir(lock_dir: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        match fs::DirBuilder::new().mode(0o700).create(lock_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = lock_dir.parent() {
+                    fs::create_dir_all(parent).with_context(|| {
+                        format!("creating lock parent directory {}", parent.display())
+                    })?;
+                }
+                match fs::DirBuilder::new().mode(0o700).create(lock_dir) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("creating lock directory {}", lock_dir.display())
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("creating lock directory {}", lock_dir.display()));
+            }
+        }
+        let meta = fs::symlink_metadata(lock_dir)
+            .with_context(|| format!("inspecting lock directory {}", lock_dir.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            bail!("lock directory {} is not a real directory", lock_dir.display());
+        }
+        if meta.uid() != unsafe { libc::geteuid() } {
+            bail!(
+                "lock directory {} is not owned by the current user",
+                lock_dir.display()
+            );
+        }
+        if (meta.mode() & 0o077) != 0 {
+            bail!(
+                "lock directory {} has insecure permissions ({:o}); expected 0700",
+                lock_dir.display(),
+                meta.mode() & 0o777
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(lock_dir)
+            .with_context(|| format!("creating lock directory {}", lock_dir.display()))
+    }
+}
+
+fn acquire_pane_switch_lock_in(
+    lock_dir: &std::path::Path,
+    host: &str,
+    pane: &str,
+    timeout: std::time::Duration,
+) -> Result<PaneSwitchLock> {
+    ensure_lock_dir(lock_dir)?;
+    let path = pane_switch_lock_path(lock_dir, host, pane);
+    let deadline = std::time::Instant::now() + timeout;
+    let poll = std::time::Duration::from_millis(SWITCH_LOCK_POLL_MS);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::io::AsRawFd;
+        // Keep the flocked inode on disk so concurrent waiters always serialize on one file.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .with_context(|| format!("opening switch lock {}", path.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("inspecting switch lock {}", path.display()))?;
+        if !meta.file_type().is_file() {
+            bail!("switch lock {} is not a regular file", path.display());
+        }
+        if meta.uid() != unsafe { libc::geteuid() } {
+            bail!(
+                "switch lock {} is not owned by the current user",
+                path.display()
+            );
+        }
+        if (meta.mode() & 0o077) != 0 {
+            bail!(
+                "switch lock {} has insecure permissions ({:o}); expected 0600",
+                path.display(),
+                meta.mode() & 0o777
+            );
+        }
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(PaneSwitchLock { file });
+            }
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        bail!(
+                            "pane {pane} on {host} is busy with another model switch; retry after it completes"
+                        );
+                    }
+                    std::thread::sleep(poll.min(deadline - now));
+                }
+                _ => {
+                    return Err(err)
+                        .with_context(|| format!("locking switch file {}", path.display()));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(PaneSwitchLock { path }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        bail!(
+                            "pane {pane} on {host} is busy with another model switch; retry after it completes"
+                        );
+                    }
+                    std::thread::sleep(poll.min(deadline - now));
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("creating switch lock {}", path.display()));
+                }
+            }
+        }
+    }
+}
+
+fn default_switch_lock_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        env::temp_dir().join(format!("agent-loader-locks-{}", unsafe { libc::geteuid() }))
+    }
+    #[cfg(not(unix))]
+    {
+        env::temp_dir().join("agent-loader-locks")
+    }
+}
+
+fn acquire_pane_switch_lock(host: &str, pane: &str) -> Result<PaneSwitchLock> {
+    acquire_pane_switch_lock_in(
+        &default_switch_lock_dir(),
+        host,
+        pane,
+        std::time::Duration::from_millis(SWITCH_LOCK_WAIT_MS),
+    )
+}
+
+fn parse_pane_status_line(text: &str, expected_pane: &str) -> Result<i32> {
+    let mut parts = text.trim().split_whitespace();
+    let (Some(pane_id), Some(dead), Some(pid_text)) = (parts.next(), parts.next(), parts.next())
+    else {
+        bail!("unexpected tmux pane status output for {expected_pane}");
+    };
+    if parts.next().is_some() {
+        bail!("unexpected trailing fields in tmux pane status output for {expected_pane}");
+    }
+    if pane_id != expected_pane {
+        bail!("tmux returned pane {pane_id} while verifying {expected_pane}");
+    }
+    if dead != "0" {
+        bail!("pane {expected_pane} is no longer alive (pane_dead={dead})");
+    }
+    let pid = pid_text
+        .parse::<i32>()
+        .with_context(|| format!("invalid pane pid {pid_text:?} for {expected_pane}"))?;
+    if pid <= 0 {
+        bail!("invalid non-positive pane pid {pid} for {expected_pane}");
+    }
+    Ok(pid)
+}
+
+fn verify_pane_agent(host: &str, pane_id: &str, expected_agent: &str) -> Result<()> {
+    let output = tmux_on(
+        host,
+        &[
+            "display-message",
+            "-p",
+            "-t",
+            pane_id,
+            "#{pane_id} #{pane_dead} #{pane_pid}",
+        ],
+    )?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("pane {pane_id} on {host} is unavailable: {}", stderr.trim());
+    }
+    let pane_pid = parse_pane_status_line(&String::from_utf8_lossy(&output.stdout), pane_id)?;
+    let processes = if host == "local" {
+        list_processes()?
+    } else {
+        let ps = crate::remote::shell_output(
+            host,
+            &["ps", "-axo", "pid=,ppid=,pgid=,tpgid=,comm=,args="],
+            false,
+        )
+        .with_context(|| format!("could not list processes on {host}"))?;
+        if !ps.status.success() {
+            let stderr = String::from_utf8_lossy(&ps.stderr);
+            bail!("listing processes on {host} failed: {}", stderr.trim());
+        }
+        parse_processes(&String::from_utf8_lossy(&ps.stdout))
+    };
+    let job = foreground_job(pane_pid, &processes);
+    let actual = identify_agent(&job, group_leader(&job)).ok_or_else(|| {
+        anyhow::anyhow!("pane {pane_id} on {host} no longer has a live agent in the foreground")
+    })?;
+    if actual != expected_agent {
+        bail!(
+            "pane {pane_id} on {host} foreground agent changed from {expected_agent:?} to {actual:?}; aborting model switch"
+        );
+    }
+    Ok(())
 }
 
 fn execute_switch_model_plan(
@@ -686,7 +1262,21 @@ fn execute_switch_model_plan(
             agent.agent
         );
     }
-    if is_model_picker_open(&initial) {
+    if is_explicit_picker_screen(&initial) {
+        bail!(
+            "pane {} ({}) currently has an interactive picker open; dismiss it before switching models",
+            agent.pane,
+            agent.agent
+        );
+    }
+    if detect_populated_prompt_draft(&agent.agent, &initial).is_some() {
+        bail!(
+            "pane prompt already contains an unsent draft; clear or submit it before switching model (pane {} {})",
+            agent.pane,
+            agent.agent
+        );
+    }
+    if has_non_prompt_picker_indicator(&initial) {
         bail!(
             "pane {} ({}) currently has an interactive picker open; dismiss it before switching models",
             agent.pane,
@@ -837,7 +1427,14 @@ fn execute_switch_model_plan(
                         agent.pane
                     )
                 })?;
-                if !screen_has_omp_glyph(&screen, target_glyph) {
+                let mut current = parse_omp_status_line_effort(&screen).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "could not identify omp status bar effort in pane {}; refusing to assume effort {:?}",
+                        agent.pane,
+                        level
+                    )
+                })?;
+                if current != target_glyph {
                     let mut matched = false;
                     for _ in 0..OMP_MAX_CYCLE_PRESSES {
                         press_key("BTab").with_context(|| {
@@ -854,18 +1451,26 @@ fn execute_switch_model_plan(
                                 agent.pane
                             )
                         })?;
-                        if screen_has_omp_glyph(&screen, target_glyph) {
+                        current = parse_omp_status_line_effort(&screen).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "lost omp status bar effort in pane {} after sending {:?}",
+                                agent.pane,
+                                commands_sent
+                            )
+                        })?;
+                        if current == target_glyph {
                             matched = true;
                             break;
                         }
                     }
                     if !matched {
                         bail!(
-                            "omp thinking level {:?} ({}) not available for current model in pane {} after {} BTab presses",
+                            "omp thinking level {:?} ({}) not available for current model in pane {} after {} BTab presses (last observed {})",
                             level,
                             target_glyph,
                             agent.pane,
-                            OMP_MAX_CYCLE_PRESSES
+                            OMP_MAX_CYCLE_PRESSES,
+                            current
                         );
                     }
                 }
@@ -889,13 +1494,22 @@ pub fn run_switch_model(options: &SwitchModelOptions) -> Result<SwitchModelResul
         options.effort.as_deref(),
     )?;
 
+    let _switch_lock = acquire_pane_switch_lock(host, &agent.pane)?;
+    verify_pane_agent(host, &agent.pane, &agent.agent)?;
     leave_copy_mode(host, &agent.pane);
     let commands_sent = execute_switch_model_plan(
         agent,
         &plan,
         || capture_on_checked(host, &agent.pane),
-        |text| deliver_command(host, &agent.pane, text),
-        |key| send_key(host, &agent.pane, key),
+        |text| {
+            deliver_command(host, &agent.pane, text, || {
+                verify_pane_agent(host, &agent.pane, &agent.agent)
+            })
+        },
+        |key| {
+            verify_pane_agent(host, &agent.pane, &agent.agent)?;
+            send_key(host, &agent.pane, key)
+        },
         |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
     )?;
 
@@ -1923,7 +2537,12 @@ fn deliver(host: &str, pane: &str, message: &[u8], submit: bool) -> Result<()> {
     deliver_with_enter_keys(host, pane, message, keys)
 }
 
-fn deliver_command(host: &str, pane: &str, command: &str) -> Result<()> {
+fn deliver_command(
+    host: &str,
+    pane: &str,
+    command: &str,
+    verify_before_submit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     if command.as_bytes().contains(&0) {
         bail!("command contains a NUL byte");
     }
@@ -1935,6 +2554,7 @@ fn deliver_command(host: &str, pane: &str, command: &str) -> Result<()> {
         );
     }
     std::thread::sleep(std::time::Duration::from_millis(COMMAND_SUBMIT_DELAY_MS));
+    verify_before_submit()?;
     send_key(host, pane, "C-m")
 }
 
@@ -2275,7 +2895,8 @@ fn list_processes() -> Result<Vec<Process>> {
         .output()
         .context("could not list processes")?;
     if !output.status.success() {
-        return Ok(Vec::new());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("listing processes failed: {}", stderr.trim());
     }
     Ok(parse_processes(&String::from_utf8_lossy(&output.stdout)))
 }
@@ -5372,8 +5993,8 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
         assert!(is_opencode_effort_picker_open(
             "              Select variant                                   esc\n              Search\n   ┃          Default\n   ┃  Ask     low\n   ┃  Buil    high"
         ));
-        assert!(!screen_has_omp_glyph("The glyph ◒ appeared in prose", '◒'));
-        assert!(screen_has_omp_glyph("π > ◒ grok-4 > 📁 demo", '◒'));
+        assert_eq!(parse_omp_status_line_effort("The glyph ◒ appeared in prose"), None);
+        assert_eq!(parse_omp_status_line_effort("π > ◒ grok-4 > 📁 demo"), Some('◒'));
         assert_eq!(canonical_agent("cursor-agent"), Some("agent"));
 
         // Web-only launcher pane is rejected.
@@ -5388,6 +6009,396 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
         )
         .unwrap_err();
         assert!(err.to_string().contains("web-only"));
+    }
+
+    #[test]
+    fn omp_status_line_effort_ignores_transcript_quotes_and_missing_footer() {
+        let screen = "> ● done\n╰─ \nπ > ◔ grok-4 > 📁 pi-rs > 38%";
+        assert_eq!(parse_omp_status_line_effort(screen), Some('◔'));
+        assert_eq!(parse_omp_status_line_effort("> ● done"), None);
+        assert_eq!(parse_omp_status_line_effort("> π > ● done\n╰─ "), None);
+        assert_eq!(parse_omp_status_line_effort("π > ●"), None);
+        assert_eq!(parse_omp_status_line_effort("π > ● done"), None);
+        assert_eq!(parse_omp_status_line_effort("π ● done > note"), None);
+        assert_eq!(parse_omp_status_line_effort("π ● reached 100%"), None);
+        assert_eq!(parse_omp_status_line_effort("π > ● reached 100%"), None);
+        assert_eq!(parse_omp_status_line_effort("π wrote > ● done"), None);
+        assert_eq!(parse_omp_status_line_effort("π > ● done\n╰─ "), None);
+        assert_eq!(
+            parse_omp_status_line_effort(
+                "π > ● old > 📁 demo\n╰─ \n⠹ 10m > ◕ GPT-5.6-Sol > Goal 0 > 📁 demo"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_omp_status_line_effort("π > ◔ grok-4 > 38%"),
+            Some('◔')
+        );
+        assert_eq!(
+            parse_omp_status_line_effort("π > ◔ grok-4 > 📁 pi-rs > ●-branch > 38%"),
+            Some('◔')
+        );
+        assert_eq!(
+            parse_omp_status_line_effort("π 10m > ◕ GPT-5.6-Sol > Goal 0 > 📁 demo > mast..."),
+            Some('◕')
+        );
+        assert_eq!(
+            parse_omp_status_line_effort("π ◔ grok-4 > 📁 pi-rs > 38%"),
+            Some('◔')
+        );
+        assert_eq!(
+            parse_omp_status_line_effort("π > ◔ grok-4 📁 pi-rs"),
+            Some('◔')
+        );
+        assert_eq!(
+            parse_omp_status_line_effort("π > ● old > 📁 old\n╰─ \nπ > ◔ grok-4 > 📁 pi-rs > 38%"),
+            Some('◔')
+        );
+
+        let omp_agent = LiveAgent {
+            host: "local".to_owned(),
+            session: "omlo-demo".to_owned(),
+            window: "omp".to_owned(),
+            pane: "%12".to_owned(),
+            target: "omlo-demo:0.0".to_owned(),
+            cwd: "/workspace/demo".to_owned(),
+            agent: "omp".to_owned(),
+            branch: String::new(),
+            diff_summary: String::new(),
+            diff: None,
+            state: AgentState::Idle,
+            idle_secs: 0,
+            snippet: String::new(),
+        };
+        let max_plan = plan_switch_model("omp", None, Some("max")).unwrap();
+
+        let mut keys = Vec::new();
+        let err = execute_switch_model_plan(
+            &omp_agent,
+            &max_plan,
+            || Ok("> ● done\n╰─ \nπ > ◔ grok-4 > 📁 pi-rs > 38%".to_owned()),
+            |_| Ok(()),
+            |k| {
+                keys.push(k.to_owned());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not available"));
+        assert_eq!(keys.len(), OMP_MAX_CYCLE_PRESSES);
+
+        let mut keys = Vec::new();
+        let err = execute_switch_model_plan(
+            &omp_agent,
+            &max_plan,
+            || Ok("> ● done".to_owned()),
+            |_| Ok(()),
+            |k| {
+                keys.push(k.to_owned());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("could not identify omp status bar effort"));
+        assert!(keys.is_empty());
+
+        let mut calls = 0usize;
+        let err = execute_switch_model_plan(
+            &omp_agent,
+            &max_plan,
+            || {
+                calls += 1;
+                if calls <= 2 {
+                    Ok("π > ◔ grok-4 > 📁 pi-rs > 38%".to_owned())
+                } else {
+                    Ok("status vanished".to_owned())
+                }
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("lost omp status bar effort"));
+    }
+
+    #[test]
+    fn prompt_draft_guard_blocks_unsent_drafts_and_allows_empty_or_placeholder() {
+        assert_eq!(
+            detect_populated_prompt_draft("omp", "done\n╰─ fix this bug please\nπ > ◔ grok-4 > 📁 pi-rs > 38%"),
+            Some("fix this bug please".to_owned())
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("pi", "╰─ draft\n╰──────╯\nπ > ◔ grok-4 > 📁 pi-rs > 38%"),
+            Some("draft".to_owned())
+        );
+        assert_eq!(
+            detect_populated_prompt_draft(
+                "rpi",
+                "│ stale text above box │\n╰─  ───────────╯\nπ > ◔ grok-4 > 📁 pi-rs > 38%"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft(
+                "rpi",
+                "│ stale text above box │\n╭──────────────╮\n│              │\n╰──────────────╯"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft(
+                "rpi",
+                "╭──────────────╮\n│ fix rpi box  │\n╰──────────────╯\nπ > ◔ grok-4 > 📁 pi-rs > 38%"
+            ),
+            Some("fix rpi box".to_owned())
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("omp", "╰─ line 1\n   line 2\n╰──────╯"),
+            Some("line 1\nline 2".to_owned())
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("codex", "› line 1\n  line 2"),
+            Some("line 1\nline 2".to_owned())
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("grok", "> line 1\n  line 2"),
+            Some("line 1\nline 2".to_owned())
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("codex", "› fix build\ngpt-5 · 82% left"),
+            Some("fix build".to_owned())
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("claude", "❯ fix build\nclaude · 38% context"),
+            Some("fix build".to_owned())
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("opencode", "> fix build\nctrl+p commands"),
+            Some("fix build".to_owned())
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("codex", "› old prompt\nAssistant answer line"),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("rpi", "╰─ "),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("omp", "> ● done\n╰─ \nπ > ◔ grok-4 > 📁 pi-rs > 38%"),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("claude", "ok\n────────\n❯ hello world\n────────\n  ? for shortcuts"),
+            Some("hello world".to_owned())
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("claude", "❯ "),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("codex", "› "),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("codex", "› Ask anything..."),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("grok", "> Type a message..."),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("opencode", "> Message..."),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("opencode", "> "),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("droid", "> fix tests"),
+            Some("fix tests".to_owned())
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("antigravity", "› check build"),
+            Some("check build".to_owned())
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("agent", "→ Add a follow-up   ctrl+c to stop"),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("agent", "→ fix tests"),
+            Some("fix tests".to_owned())
+        );
+
+        let omp_agent = LiveAgent {
+            host: "local".to_owned(),
+            session: "omlo-demo".to_owned(),
+            window: "omp".to_owned(),
+            pane: "%12".to_owned(),
+            target: "omlo-demo:0.0".to_owned(),
+            cwd: "/workspace/demo".to_owned(),
+            agent: "omp".to_owned(),
+            branch: String::new(),
+            diff_summary: String::new(),
+            diff: None,
+            state: AgentState::Idle,
+            idle_secs: 0,
+            snippet: String::new(),
+        };
+        let omp_plan = plan_switch_model("omp", Some("cliproxy/grok-4"), None).unwrap();
+        let mut delivered = Vec::new();
+        let mut keys = Vec::new();
+        let err = execute_switch_model_plan(
+            &omp_agent,
+            &omp_plan,
+            || Ok("╰─ fix this bug please\nπ > ◔ grok-4 > 📁 pi-rs > 38%".to_owned()),
+            |cmd| {
+                delivered.push(cmd.to_owned());
+                Ok(())
+            },
+            |k| {
+                keys.push(k.to_owned());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("pane prompt already contains an unsent draft; clear or submit it before switching model"));
+        assert!(delivered.is_empty());
+        assert!(keys.is_empty());
+
+        let claude_agent = LiveAgent {
+            agent: "claude".to_owned(),
+            session: "cclo-demo".to_owned(),
+            window: "claude".to_owned(),
+            ..omp_agent.clone()
+        };
+        let claude_plan = plan_switch_model("claude", Some("opus"), None).unwrap();
+        let mut delivered = Vec::new();
+        let err = execute_switch_model_plan(
+            &claude_agent,
+            &claude_plan,
+            || Ok("1. Run tests\n2. Check logs\n──────\n❯ hello world\n──────\n  ? for shortcuts".to_owned()),
+            |cmd| {
+                delivered.push(cmd.to_owned());
+                Ok(())
+            },
+            |_| Ok(()),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unsent draft"));
+        assert!(delivered.is_empty());
+
+        let sent = execute_switch_model_plan(
+            &claude_agent,
+            &claude_plan,
+            || Ok("done\n──────\n❯ \n──────\n  ? for shortcuts".to_owned()),
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(sent, vec!["/model opus"]);
+
+        let err = execute_switch_model_plan(
+            &claude_agent,
+            &claude_plan,
+            || Ok("❯ accept\n❯ reject".to_owned()),
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("interactive picker open"));
+    }
+
+    #[test]
+    fn pane_switch_lock_rejects_overlap_and_serializes_same_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks_dir = dir.path().join("locks");
+        let short = std::time::Duration::from_millis(80);
+        let guard = acquire_pane_switch_lock_in(&locks_dir, "local", "%12", short).unwrap();
+
+        let err = match acquire_pane_switch_lock_in(&locks_dir, "local", "%12", short) {
+            Ok(_) => panic!("second lock on same (host, pane) must fail while held"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("busy with another model switch"));
+
+        let _other_pane = acquire_pane_switch_lock_in(&locks_dir, "local", "%13", short).unwrap();
+        let _other_host = acquire_pane_switch_lock_in(&locks_dir, "remote", "%12", short).unwrap();
+        drop(guard);
+
+        let _reacquired = acquire_pane_switch_lock_in(&locks_dir, "local", "%12", short).unwrap();
+        drop(_reacquired);
+
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wait = std::time::Duration::from_secs(2);
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let lock_dir = locks_dir.clone();
+            let active = active.clone();
+            let max_active = max_active.clone();
+            handles.push(std::thread::spawn(move || {
+                let _lock = acquire_pane_switch_lock_in(&lock_dir, "local", "%12", wait).unwrap();
+                let current = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(max_active.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        assert_eq!(parse_pane_status_line("%12 0 4242\n", "%12").unwrap(), 4242);
+        assert!(parse_pane_status_line("%12 0 4242 extra\n", "%12").is_err());
+        assert!(parse_pane_status_line("%12 0 0\n", "%12").is_err());
+        assert!(parse_pane_status_line("%12 0 -1\n", "%12").is_err());
+        assert!(parse_pane_status_line("%12 1 4242\n", "%12").is_err());
+        assert!(parse_pane_status_line("%99 0 4242\n", "%12").is_err());
+        assert!(parse_pane_status_line("bad output", "%12").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let expected_suffix = format!("agent-loader-locks-{}", unsafe { libc::geteuid() });
+            assert_eq!(
+                default_switch_lock_dir().file_name().and_then(|n| n.to_str()),
+                Some(expected_suffix.as_str())
+            );
+
+            let loose_dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(loose_dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            let err = match acquire_pane_switch_lock_in(loose_dir.path(), "local", "%12", short) {
+                Ok(_) => panic!("loose lock directory must fail closed"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("insecure permissions"));
+
+            let file_dir = tempfile::tempdir().unwrap();
+            let file_locks_dir = file_dir.path().join("locks");
+            ensure_lock_dir(&file_locks_dir).unwrap();
+            let lock_path = pane_switch_lock_path(&file_locks_dir, "local", "%12");
+            fs::write(&lock_path, "").unwrap();
+            fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let err = match acquire_pane_switch_lock_in(&file_locks_dir, "local", "%12", short) {
+                Ok(_) => panic!("loose lock file must fail closed"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("insecure permissions"));
+        }
     }
 
     #[test]
