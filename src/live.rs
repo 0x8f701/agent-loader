@@ -39,6 +39,8 @@ const KEEP_FOOTER_LINES: usize = 6;
 const AGENT_ALIASES: &[(&str, &str)] = &[
     ("agent", "agent"),
     ("agentlo", "agent"),
+    ("cursor", "agent"),
+    ("cursor-agent", "agent"),
     ("agy", "antigravity"),
     ("agyo", "antigravity"),
     ("cclo", "claude"),
@@ -342,15 +344,43 @@ pub(crate) struct SwitchModelPlan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SwitchModelStepKind {
+    Command(String),
+    ConfirmIfPicker { required: bool },
+    FilterPicker(String),
+    OpenCodeEffortPicker(Option<String>),
+    CycleOmpThinking(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SwitchModelStep {
-    pub text: String,
+    pub kind: SwitchModelStepKind,
     pub delay_before_ms: u64,
-    pub require_picker_open: bool,
 }
 
 const PICKER_POLL_INTERVAL_MS: u64 = 100;
 const PICKER_WAIT_ATTEMPTS: usize = 15;
-const FOLLOWUP_COMMAND_DELAY_MS: u64 = 250;
+const OPTIONAL_PICKER_WAIT_ATTEMPTS: usize = 8;
+const FOLLOWUP_COMMAND_DELAY_MS: u64 = 300;
+const COMMAND_SUBMIT_DELAY_MS: u64 = 200;
+const OMP_CYCLE_DELAY_MS: u64 = 300;
+const OMP_MAX_CYCLE_PRESSES: usize = 8;
+
+fn omp_thinking_glyph(level: &str) -> Result<char> {
+    match level.to_ascii_lowercase().as_str() {
+        "off" | "none" => Ok('⦸'),
+        "auto" => Ok('⟳'),
+        "minimal" | "min" => Ok('○'),
+        "low" => Ok('◔'),
+        "medium" | "med" => Ok('◒'),
+        "high" => Ok('◑'),
+        "xhigh" | "extra-high" => Ok('◕'),
+        "max" => Ok('●'),
+        _ => bail!(
+            "unsupported omp thinking level {level:?}; expected off, auto, minimal, low, medium, high, xhigh, or max"
+        ),
+    }
+}
 
 pub(crate) fn plan_switch_model(
     agent: &str,
@@ -366,21 +396,55 @@ pub(crate) fn plan_switch_model(
     let desc = crate::capabilities::descriptor_for_agent(agent)
         .ok_or_else(|| anyhow::anyhow!("unsupported live agent {agent:?}"))?;
 
-    let mut steps = Vec::new();
-    let method: &'static str;
-
     if let Some(effort_value) = effort {
         if desc.effort_command.is_none() {
-            bail!(
-                "agent {agent} does not support live effort/thinking switching"
-            );
+            bail!("agent {agent} does not support live effort/thinking switching");
         }
-        if model.is_none() {
+        if agent == "omp" {
+            omp_thinking_glyph(effort_value)?;
+        }
+    }
+
+    let mut steps = Vec::new();
+
+    // Codex accepts inline `--reasoning=<effort>` on `/model`.
+    if agent == "codex" {
+        if let Some(effort_value) = effort {
+            let cmd = match model {
+                Some(model_value) => format!("/model {model_value} --reasoning={effort_value}"),
+                None => format!("/model --reasoning={effort_value}"),
+            };
+            steps.push(SwitchModelStep {
+                kind: SwitchModelStepKind::Command(cmd),
+                delay_before_ms: 0,
+            });
+            return Ok(SwitchModelPlan {
+                method: "slash_arg",
+                steps,
+            });
+        }
+    }
+
+    // Effort-only requests for agents with a direct effort command or key cycle.
+    if model.is_none() {
+        if let Some(effort_value) = effort {
+            if agent == "omp" {
+                steps.push(SwitchModelStep {
+                    kind: SwitchModelStepKind::CycleOmpThinking(effort_value.to_owned()),
+                    delay_before_ms: 0,
+                });
+                return Ok(SwitchModelPlan {
+                    method: "key_cycle",
+                    steps,
+                });
+            }
+            if agent == "opencode" {
+                bail!("opencode effort is chosen inside /models; specify a model alongside --effort");
+            }
             let cmd = desc.effort_command.expect("checked");
             steps.push(SwitchModelStep {
-                text: format!("{cmd} {effort_value}"),
+                kind: SwitchModelStepKind::Command(format!("{cmd} {effort_value}")),
                 delay_before_ms: 0,
-                require_picker_open: false,
             });
             return Ok(SwitchModelPlan {
                 method: "effort_command",
@@ -389,6 +453,7 @@ pub(crate) fn plan_switch_model(
         }
     }
 
+    let method: &'static str;
     match desc.model_switch {
         crate::capabilities::StaticModelSwitch::Unsupported => {
             bail!("agent {agent} does not support live model switching");
@@ -398,17 +463,21 @@ pub(crate) fn plan_switch_model(
                 Some(model_value) => {
                     method = "slash_arg";
                     steps.push(SwitchModelStep {
-                        text: format!("{command} {model_value}"),
+                        kind: SwitchModelStepKind::Command(format!("{command} {model_value}")),
                         delay_before_ms: 0,
-                        require_picker_open: false,
                     });
+                    if agent == "agent" || agent == "pi" {
+                        steps.push(SwitchModelStep {
+                            kind: SwitchModelStepKind::ConfirmIfPicker { required: false },
+                            delay_before_ms: PICKER_POLL_INTERVAL_MS,
+                        });
+                    }
                 }
                 None => {
                     method = "slash_picker";
                     steps.push(SwitchModelStep {
-                        text: command.to_owned(),
+                        kind: SwitchModelStepKind::Command(command.to_owned()),
                         delay_before_ms: 0,
-                        require_picker_open: false,
                     });
                 }
             }
@@ -418,22 +487,27 @@ pub(crate) fn plan_switch_model(
                 Some(model_value) => {
                     method = "slash_picker_filter";
                     steps.push(SwitchModelStep {
-                        text: command.to_owned(),
+                        kind: SwitchModelStepKind::Command(command.to_owned()),
                         delay_before_ms: 0,
-                        require_picker_open: false,
                     });
                     steps.push(SwitchModelStep {
-                        text: model_value.to_owned(),
+                        kind: SwitchModelStepKind::FilterPicker(model_value.to_owned()),
                         delay_before_ms: PICKER_POLL_INTERVAL_MS,
-                        require_picker_open: true,
                     });
+                    if agent == "opencode" {
+                        steps.push(SwitchModelStep {
+                            kind: SwitchModelStepKind::OpenCodeEffortPicker(
+                                effort.map(str::to_owned),
+                            ),
+                            delay_before_ms: PICKER_POLL_INTERVAL_MS,
+                        });
+                    }
                 }
                 None => {
                     method = "slash_picker";
                     steps.push(SwitchModelStep {
-                        text: command.to_owned(),
+                        kind: SwitchModelStepKind::Command(command.to_owned()),
                         delay_before_ms: 0,
-                        require_picker_open: false,
                     });
                 }
             }
@@ -441,14 +515,20 @@ pub(crate) fn plan_switch_model(
     }
 
     if let Some(effort_value) = effort {
-        let cmd = desc
-            .effort_command
-            .ok_or_else(|| anyhow::anyhow!("agent {agent} does not support live effort switching"))?;
-        steps.push(SwitchModelStep {
-            text: format!("{cmd} {effort_value}"),
-            delay_before_ms: FOLLOWUP_COMMAND_DELAY_MS,
-            require_picker_open: false,
-        });
+        if agent == "omp" {
+            steps.push(SwitchModelStep {
+                kind: SwitchModelStepKind::CycleOmpThinking(effort_value.to_owned()),
+                delay_before_ms: FOLLOWUP_COMMAND_DELAY_MS,
+            });
+        } else if agent != "opencode" {
+            let cmd = desc.effort_command.ok_or_else(|| {
+                anyhow::anyhow!("agent {agent} does not support live effort switching")
+            })?;
+            steps.push(SwitchModelStep {
+                kind: SwitchModelStepKind::Command(format!("{cmd} {effort_value}")),
+                delay_before_ms: FOLLOWUP_COMMAND_DELAY_MS,
+            });
+        }
     }
 
     Ok(SwitchModelPlan { method, steps })
@@ -519,12 +599,63 @@ fn is_model_picker_open(screen: &str) -> bool {
         "select model",
         "switch model",
         "enter to select",
+        "enter select",
         "esc to cancel",
         "esc to close",
+        "esc cancel",
+        "esc back",
         "search models",
+        "type search",
+        "type to filter",
+        "models matching",
+        "connect provider",
+        "favorite ctrl+f",
     ]
     .iter()
     .any(|marker| lowered.contains(marker))
+}
+
+fn is_opencode_effort_picker_open(screen: &str) -> bool {
+    let lines = last_nonempty_lines(screen, STRUCT_LINES);
+    let lowered = lines.join("\n").to_ascii_lowercase();
+    if lowered.contains("connect provider") || lowered.contains("favorite ctrl+f") {
+        return false;
+    }
+    if lowered.contains("select variant") {
+        return true;
+    }
+    let mut has_default = false;
+    let mut level_count = 0usize;
+    for line in lines {
+        let token = line
+            .trim()
+            .trim_start_matches(|ch: char| {
+                matches!(ch, '>' | '›' | '▸' | '❯' | '•' | '●' | '○' | '│' | '┃' | '*')
+                    || ch.is_whitespace()
+            })
+            .trim_end_matches(|ch: char| matches!(ch, '│' | '┃') || ch.is_whitespace())
+            .to_ascii_lowercase();
+        if token == "default" {
+            has_default = true;
+        } else if matches!(
+            token.as_str(),
+            "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        ) {
+            level_count += 1;
+        }
+    }
+    has_default && level_count >= 2
+}
+
+fn screen_has_omp_glyph(screen: &str, glyph: char) -> bool {
+    last_nonempty_lines(screen, 4).into_iter().any(|line| {
+        line.contains(glyph)
+            && (line.contains('π')
+                || line.contains('📁')
+                || line.contains('🗑')
+                || line.contains('%')
+                || line.contains('>'))
+    })
 }
 
 fn execute_switch_model_plan(
@@ -532,6 +663,7 @@ fn execute_switch_model_plan(
     plan: &SwitchModelPlan,
     mut capture: impl FnMut() -> Result<String>,
     mut deliver_step: impl FnMut(&str) -> Result<()>,
+    mut press_key: impl FnMut(&str) -> Result<()>,
     mut sleep_ms: impl FnMut(u64),
 ) -> Result<Vec<String>> {
     if is_web_only_live_agent(agent) {
@@ -564,43 +696,181 @@ fn execute_switch_model_plan(
 
     let mut commands_sent = Vec::with_capacity(plan.steps.len());
     for step in &plan.steps {
-        if step.require_picker_open {
-            let mut opened = false;
-            for _ in 0..PICKER_WAIT_ATTEMPTS {
-                sleep_ms(step.delay_before_ms);
-                let after = capture().with_context(|| {
-                    format!(
-                        "verifying model picker in pane {} after sending {:?}",
-                        agent.pane, commands_sent
-                    )
+        match &step.kind {
+            SwitchModelStepKind::Command(text) => {
+                if step.delay_before_ms > 0 {
+                    sleep_ms(step.delay_before_ms);
+                }
+                deliver_step(text).with_context(|| {
+                    if commands_sent.is_empty() {
+                        format!("delivering {:?} to pane {}", text, agent.pane)
+                    } else {
+                        format!(
+                            "delivering {:?} to pane {} after already sending {:?}",
+                            text, agent.pane, commands_sent
+                        )
+                    }
                 })?;
-                if is_model_picker_open(&after) {
-                    opened = true;
-                    break;
+                commands_sent.push(text.clone());
+            }
+            SwitchModelStepKind::ConfirmIfPicker { required } => {
+                let attempts = if *required {
+                    PICKER_WAIT_ATTEMPTS
+                } else {
+                    OPTIONAL_PICKER_WAIT_ATTEMPTS
+                };
+                let mut opened = false;
+                for _ in 0..attempts {
+                    sleep_ms(step.delay_before_ms);
+                    let after = capture().with_context(|| {
+                        format!(
+                            "checking picker state in pane {} after sending {:?}",
+                            agent.pane, commands_sent
+                        )
+                    })?;
+                    if is_model_picker_open(&after) {
+                        opened = true;
+                        break;
+                    }
+                }
+                if opened {
+                    press_key("C-m").with_context(|| {
+                        format!(
+                            "confirming picker selection in pane {} after sending {:?}",
+                            agent.pane, commands_sent
+                        )
+                    })?;
+                    commands_sent.push("C-m".to_owned());
+                } else if *required {
+                    bail!(
+                        "model picker did not appear in pane {} ({}) after sending {:?}",
+                        agent.pane,
+                        agent.agent,
+                        commands_sent
+                    );
                 }
             }
-            if !opened {
-                bail!(
-                    "model picker did not appear in pane {} ({}) after sending {:?}; refusing to type filter text",
-                    agent.pane,
-                    agent.agent,
-                    commands_sent
-                );
+            SwitchModelStepKind::FilterPicker(filter) => {
+                let mut opened = false;
+                for _ in 0..PICKER_WAIT_ATTEMPTS {
+                    sleep_ms(step.delay_before_ms);
+                    let after = capture().with_context(|| {
+                        format!(
+                            "verifying model picker in pane {} after sending {:?}",
+                            agent.pane, commands_sent
+                        )
+                    })?;
+                    if is_model_picker_open(&after) {
+                        opened = true;
+                        break;
+                    }
+                }
+                if !opened {
+                    bail!(
+                        "model picker did not appear in pane {} ({}) after sending {:?}; refusing to type filter text",
+                        agent.pane,
+                        agent.agent,
+                        commands_sent
+                    );
+                }
+                deliver_step(filter).with_context(|| {
+                    format!(
+                        "delivering filter {:?} to pane {} after already sending {:?}",
+                        filter, agent.pane, commands_sent
+                    )
+                })?;
+                commands_sent.push(filter.clone());
             }
-        } else if step.delay_before_ms > 0 {
-            sleep_ms(step.delay_before_ms);
+            SwitchModelStepKind::OpenCodeEffortPicker(effort) => {
+                let mut opened = false;
+                for _ in 0..OPTIONAL_PICKER_WAIT_ATTEMPTS {
+                    sleep_ms(step.delay_before_ms);
+                    let after = capture().with_context(|| {
+                        format!(
+                            "checking effort sub-picker in pane {} after sending {:?}",
+                            agent.pane, commands_sent
+                        )
+                    })?;
+                    if is_opencode_effort_picker_open(&after) {
+                        opened = true;
+                        break;
+                    }
+                }
+                if opened {
+                    match effort.as_deref() {
+                        Some(level) => {
+                            deliver_step(level).with_context(|| {
+                                format!(
+                                    "selecting effort {:?} in pane {} after sending {:?}",
+                                    level, agent.pane, commands_sent
+                                )
+                            })?;
+                            commands_sent.push(level.to_owned());
+                        }
+                        None => {
+                            press_key("C-m").with_context(|| {
+                                format!(
+                                    "confirming default effort in pane {} after sending {:?}",
+                                    agent.pane, commands_sent
+                                )
+                            })?;
+                            commands_sent.push("C-m".to_owned());
+                        }
+                    }
+                } else if effort.is_some() {
+                    bail!(
+                        "effort sub-picker did not appear in pane {} ({}) after sending {:?}",
+                        agent.pane,
+                        agent.agent,
+                        commands_sent
+                    );
+                }
+            }
+            SwitchModelStepKind::CycleOmpThinking(level) => {
+                if step.delay_before_ms > 0 {
+                    sleep_ms(step.delay_before_ms);
+                }
+                let target_glyph = omp_thinking_glyph(level)?;
+                let mut screen = capture().with_context(|| {
+                    format!(
+                        "capturing pane {} before cycling omp thinking level",
+                        agent.pane
+                    )
+                })?;
+                if !screen_has_omp_glyph(&screen, target_glyph) {
+                    let mut matched = false;
+                    for _ in 0..OMP_MAX_CYCLE_PRESSES {
+                        press_key("BTab").with_context(|| {
+                            format!(
+                                "cycling omp thinking effort in pane {} after sending {:?}",
+                                agent.pane, commands_sent
+                            )
+                        })?;
+                        commands_sent.push("BTab".to_owned());
+                        sleep_ms(OMP_CYCLE_DELAY_MS);
+                        screen = capture().with_context(|| {
+                            format!(
+                                "capturing pane {} while cycling omp thinking level",
+                                agent.pane
+                            )
+                        })?;
+                        if screen_has_omp_glyph(&screen, target_glyph) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        bail!(
+                            "omp thinking level {:?} ({}) not available for current model in pane {} after {} BTab presses",
+                            level,
+                            target_glyph,
+                            agent.pane,
+                            OMP_MAX_CYCLE_PRESSES
+                        );
+                    }
+                }
+            }
         }
-        deliver_step(&step.text).with_context(|| {
-            if commands_sent.is_empty() {
-                format!("delivering {:?} to pane {}", step.text, agent.pane)
-            } else {
-                format!(
-                    "delivering {:?} to pane {} after already sending {:?}",
-                    step.text, agent.pane, commands_sent
-                )
-            }
-        })?;
-        commands_sent.push(step.text.clone());
     }
     Ok(commands_sent)
 }
@@ -624,7 +894,8 @@ pub fn run_switch_model(options: &SwitchModelOptions) -> Result<SwitchModelResul
         agent,
         &plan,
         || capture_on_checked(host, &agent.pane),
-        |text| deliver_command(host, &agent.pane, text.as_bytes()),
+        |text| deliver_command(host, &agent.pane, text),
+        |key| send_key(host, &agent.pane, key),
         |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
     )?;
 
@@ -1652,8 +1923,19 @@ fn deliver(host: &str, pane: &str, message: &[u8], submit: bool) -> Result<()> {
     deliver_with_enter_keys(host, pane, message, keys)
 }
 
-fn deliver_command(host: &str, pane: &str, command: &[u8]) -> Result<()> {
-    deliver_with_enter_keys(host, pane, command, &["C-m"])
+fn deliver_command(host: &str, pane: &str, command: &str) -> Result<()> {
+    if command.as_bytes().contains(&0) {
+        bail!("command contains a NUL byte");
+    }
+    let literal = tmux_on(host, &["send-keys", "-t", pane, "-l", "--", command])?;
+    if !literal.status.success() {
+        bail!(
+            "tmux send-keys -l failed: {}",
+            String::from_utf8_lossy(&literal.stderr).trim()
+        );
+    }
+    std::thread::sleep(std::time::Duration::from_millis(COMMAND_SUBMIT_DELAY_MS));
+    send_key(host, pane, "C-m")
 }
 
 fn tmux_on(host: &str, args: &[&str]) -> Result<std::process::Output> {
@@ -1666,7 +1948,7 @@ fn tmux_on(host: &str, args: &[&str]) -> Result<std::process::Output> {
         let mut remote = Vec::with_capacity(args.len() + 1);
         remote.push("tmux");
         remote.extend(args.iter().copied());
-        crate::remote::output(host, &remote, false)
+        crate::remote::shell_output(host, &remote, false)
             .with_context(|| format!("could not run tmux on {host}"))
     }
 }
@@ -4759,42 +5041,138 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
         let omp = plan_switch_model("omp", Some("cliproxy/grok-4"), Some("high")).unwrap();
         assert_eq!(omp.method, "slash_arg");
         assert_eq!(omp.steps.len(), 2);
-        assert_eq!(omp.steps[0].text, "/model cliproxy/grok-4");
-        assert_eq!(omp.steps[1].text, "/thinking high");
+        assert_eq!(
+            omp.steps[0].kind,
+            SwitchModelStepKind::Command("/model cliproxy/grok-4".to_owned())
+        );
+        assert_eq!(
+            omp.steps[1].kind,
+            SwitchModelStepKind::CycleOmpThinking("high".to_owned())
+        );
 
         let claude = plan_switch_model("claude", Some("opus"), Some("high")).unwrap();
         assert_eq!(claude.method, "slash_arg");
-        assert_eq!(claude.steps[0].text, "/model opus");
-        assert_eq!(claude.steps[1].text, "/effort high");
+        assert_eq!(
+            claude.steps[0].kind,
+            SwitchModelStepKind::Command("/model opus".to_owned())
+        );
+        assert_eq!(
+            claude.steps[1].kind,
+            SwitchModelStepKind::Command("/effort high".to_owned())
+        );
+
+        let agy = plan_switch_model("antigravity", Some("gemini-4-neon-medium"), Some("low")).unwrap();
+        assert_eq!(agy.method, "slash_arg");
+        assert_eq!(
+            agy.steps[0].kind,
+            SwitchModelStepKind::Command("/model gemini-4-neon-medium".to_owned())
+        );
+        assert_eq!(
+            agy.steps[1].kind,
+            SwitchModelStepKind::Command("/effort low".to_owned())
+        );
+
+        let codex = plan_switch_model("codex", Some("astra"), Some("high")).unwrap();
+        assert_eq!(codex.method, "slash_arg");
+        assert_eq!(codex.steps.len(), 1);
+        assert_eq!(
+            codex.steps[0].kind,
+            SwitchModelStepKind::Command("/model astra --reasoning=high".to_owned())
+        );
+
+        let codex_effort_only = plan_switch_model("codex", None, Some("low")).unwrap();
+        assert_eq!(codex_effort_only.method, "slash_arg");
+        assert_eq!(codex_effort_only.steps.len(), 1);
+        assert_eq!(
+            codex_effort_only.steps[0].kind,
+            SwitchModelStepKind::Command("/model --reasoning=low".to_owned())
+        );
+
+        let cursor = plan_switch_model("agent", Some("auto"), None).unwrap();
+        assert_eq!(cursor.method, "slash_arg");
+        assert_eq!(cursor.steps.len(), 2);
+        assert_eq!(
+            cursor.steps[0].kind,
+            SwitchModelStepKind::Command("/model auto".to_owned())
+        );
+        assert_eq!(
+            cursor.steps[1].kind,
+            SwitchModelStepKind::ConfirmIfPicker { required: false }
+        );
+
+        let pi_plan = plan_switch_model("pi", Some("openai/gpt-5"), Some("high")).unwrap();
+        assert_eq!(pi_plan.method, "slash_arg");
+        assert_eq!(pi_plan.steps.len(), 3);
+        assert_eq!(
+            pi_plan.steps[1].kind,
+            SwitchModelStepKind::ConfirmIfPicker { required: false }
+        );
+        assert_eq!(
+            pi_plan.steps[2].kind,
+            SwitchModelStepKind::Command("/thinking high".to_owned())
+        );
+
+        let omp_effort_only = plan_switch_model("omp", None, Some("medium")).unwrap();
+        assert_eq!(omp_effort_only.method, "key_cycle");
+        assert_eq!(
+            omp_effort_only.steps[0].kind,
+            SwitchModelStepKind::CycleOmpThinking("medium".to_owned())
+        );
+
+        assert!(plan_switch_model("opencode", None, Some("high")).is_err());
 
         let effort_only = plan_switch_model("grok", None, Some("medium")).unwrap();
         assert_eq!(effort_only.method, "effort_command");
         assert_eq!(effort_only.steps.len(), 1);
-        assert_eq!(effort_only.steps[0].text, "/effort medium");
+        assert_eq!(
+            effort_only.steps[0].kind,
+            SwitchModelStepKind::Command("/effort medium".to_owned())
+        );
 
         let opencode_picker = plan_switch_model("opencode", None, None).unwrap();
         assert_eq!(opencode_picker.method, "slash_picker");
-        assert_eq!(opencode_picker.steps[0].text, "/models");
+        assert_eq!(
+            opencode_picker.steps[0].kind,
+            SwitchModelStepKind::Command("/models".to_owned())
+        );
 
-        let opencode_filter = plan_switch_model("opencode", Some("opencode/claude-opus-5"), None).unwrap();
+        let opencode_filter =
+            plan_switch_model("opencode", Some("opencode/claude-opus-5"), Some("high")).unwrap();
         assert_eq!(opencode_filter.method, "slash_picker_filter");
-        assert_eq!(opencode_filter.steps.len(), 2);
-        assert_eq!(opencode_filter.steps[0].text, "/models");
-        assert_eq!(opencode_filter.steps[1].text, "opencode/claude-opus-5");
+        assert_eq!(opencode_filter.steps.len(), 3);
+        assert_eq!(
+            opencode_filter.steps[0].kind,
+            SwitchModelStepKind::Command("/models".to_owned())
+        );
+        assert_eq!(
+            opencode_filter.steps[1].kind,
+            SwitchModelStepKind::FilterPicker("opencode/claude-opus-5".to_owned())
+        );
+        assert_eq!(
+            opencode_filter.steps[2].kind,
+            SwitchModelStepKind::OpenCodeEffortPicker(Some("high".to_owned()))
+        );
 
         let droid_filter = plan_switch_model("droid", Some("opus"), None).unwrap();
         assert_eq!(droid_filter.method, "slash_picker_filter");
-        assert_eq!(droid_filter.steps[0].text, "/model");
-        assert_eq!(droid_filter.steps[1].text, "opus");
+        assert_eq!(
+            droid_filter.steps[0].kind,
+            SwitchModelStepKind::Command("/model".to_owned())
+        );
+        assert_eq!(
+            droid_filter.steps[1].kind,
+            SwitchModelStepKind::FilterPicker("opus".to_owned())
+        );
 
         assert!(plan_switch_model("dsh", Some("deepseek"), None).is_err());
-        assert!(plan_switch_model("codex", Some("gpt-5"), Some("high")).is_err());
+        assert!(plan_switch_model("droid", Some("opus"), Some("high")).is_err());
         assert!(plan_switch_model("omp", Some("bad\nline"), None).is_err());
         assert!(plan_switch_model("omp", Some("   "), None).is_err());
         assert!(plan_switch_model("omp", Some("opus /compact"), None).is_err());
         assert!(plan_switch_model("omp", Some("-flag"), None).is_err());
         assert!(plan_switch_model("omp", Some("opus\\"), None).is_err());
         assert!(plan_switch_model("omp", Some("opus\u{2028}next"), None).is_err());
+        assert!(plan_switch_model("omp", None, Some("bogus")).is_err());
     }
 
     #[test]
@@ -4814,7 +5192,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
             idle_secs: 0,
             snippet: String::new(),
         };
-        let plan = plan_switch_model("opencode", Some("opencode/claude-opus-5"), None).unwrap();
+        let plan = plan_switch_model("opencode", Some("opencode/claude-opus-5"), Some("high")).unwrap();
 
         // Capture error fails closed without delivering.
         let mut delivered = Vec::new();
@@ -4826,6 +5204,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
                 delivered.push(cmd.to_owned());
                 Ok(())
             },
+            |_| Ok(()),
             |_| {},
         )
         .unwrap_err();
@@ -4841,6 +5220,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
                 delivered.push(cmd.to_owned());
                 Ok(())
             },
+            |_| Ok(()),
             |_| {},
         )
         .unwrap_err();
@@ -4857,6 +5237,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
                 delivered.push(cmd.to_owned());
                 Ok(())
             },
+            |_| Ok(()),
             |_| {},
         )
         .unwrap_err();
@@ -4864,7 +5245,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
         assert!(err.to_string().contains("/models"));
         assert_eq!(delivered, vec!["/models"]);
 
-        // Step 2 succeeds once capture confirms picker opened.
+        // Step 2 + Step 3 succeed once capture confirms model picker and effort sub-picker opened.
         let mut delivered = Vec::new();
         let mut calls = 0usize;
         let sent = execute_switch_model_plan(
@@ -4872,21 +5253,71 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
             &plan,
             || {
                 calls += 1;
-                if calls == 1 {
-                    Ok("opencode prompt >".to_owned())
-                } else {
-                    Ok("Models\n↑↓ to navigate · enter to select · esc to cancel".to_owned())
+                match calls {
+                    1 => Ok("opencode prompt >".to_owned()),
+                    2 => Ok("Models\nConnect provider ctrl+a  Favorite ctrl+f".to_owned()),
+                    _ => Ok("Search\nDefault\nlow\nmedium\nhigh\nxhigh".to_owned()),
                 }
             },
             |cmd| {
                 delivered.push(cmd.to_owned());
                 Ok(())
             },
+            |_| Ok(()),
             |_| {},
         )
         .unwrap();
-        assert_eq!(sent, vec!["/models", "opencode/claude-opus-5"]);
+        assert_eq!(sent, vec!["/models", "opencode/claude-opus-5", "high"]);
         assert_eq!(delivered, sent);
+
+        // OMP thinking cycle presses BTab until target glyph appears.
+        let omp_agent = LiveAgent {
+            agent: "omp".to_owned(),
+            session: "omlo-demo".to_owned(),
+            window: "omp".to_owned(),
+            ..agent.clone()
+        };
+        let omp_plan = plan_switch_model("omp", None, Some("medium")).unwrap();
+        let mut keys = Vec::new();
+        let mut omp_calls = 0usize;
+        let omp_sent = execute_switch_model_plan(
+            &omp_agent,
+            &omp_plan,
+            || {
+                omp_calls += 1;
+                if omp_calls <= 2 {
+                    Ok("π > ◑ grok-4 > 📁 demo".to_owned())
+                } else {
+                    Ok("π > ◒ grok-4 > 📁 demo".to_owned())
+                }
+            },
+            |_| Ok(()),
+            |k| {
+                keys.push(k.to_owned());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(omp_sent, vec!["BTab"]);
+        assert_eq!(keys, vec!["BTab"]);
+
+        // Effort picker detector rejects model picker and ordinary prose, accepts effort rows.
+        assert!(!is_opencode_effort_picker_open(
+            "Models\nConnect provider ctrl+a  Favorite ctrl+f\nDefault\nlow\nhigh"
+        ));
+        assert!(!is_opencode_effort_picker_open(
+            "The default setting is high accuracy."
+        ));
+        assert!(is_opencode_effort_picker_open(
+            "Select effort\n> Default\n  low\n  medium\n  high"
+        ));
+        assert!(is_opencode_effort_picker_open(
+            "              Select variant                                   esc\n              Search\n   ┃          Default\n   ┃  Ask     low\n   ┃  Buil    high"
+        ));
+        assert!(!screen_has_omp_glyph("The glyph ◒ appeared in prose", '◒'));
+        assert!(screen_has_omp_glyph("π > ◒ grok-4 > 📁 demo", '◒'));
+        assert_eq!(canonical_agent("cursor-agent"), Some("agent"));
 
         // Web-only launcher pane is rejected.
         agent.session = "ocwo-demo".to_owned();
@@ -4894,6 +5325,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
             &agent,
             &plan,
             || Ok("listening on http://0.0.0.0:4096".to_owned()),
+            |_| Ok(()),
             |_| Ok(()),
             |_| {},
         )

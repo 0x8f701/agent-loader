@@ -194,6 +194,16 @@ pub fn output(host: &str, remote: &[&str], tty: bool) -> io::Result<Output> {
     }
 }
 
+pub fn shell_output(host: &str, words: &[&str], tty: bool) -> io::Result<Output> {
+    let argv = shell_argv(host, words, tty);
+    match command_from_argv(&argv).output() {
+        Err(error) if should_fallback(&error, &argv) => {
+            command_from_argv(&shell_argv_with(RemoteTool::Ssh, host, words, tty)).output()
+        }
+        other => other,
+    }
+}
+
 pub fn status(host: &str, remote: &[&str], tty: bool) -> io::Result<std::process::ExitStatus> {
     let argv = argv(host, remote, tty);
     match command_from_argv(&argv).status() {
@@ -298,6 +308,12 @@ mod tests {
         let mosh = shell_argv_with(RemoteTool::Mosh, "host-a", &words, true);
         assert!(mosh.contains(&"=my sess".to_owned()), "{mosh:?}");
         assert!(!mosh.contains(&"'=my sess'".to_owned()), "{mosh:?}");
+
+        let send_words = ["tmux", "send-keys", "-t", "%5", "-l", "--", "/model foo; id"];
+        let ssh_send = shell_argv_with(RemoteTool::Ssh, "host-a", &send_words, false);
+        assert!(ssh_send.contains(&"'/model foo; id'".to_owned()), "{ssh_send:?}");
+        let mosh_send = shell_argv_with(RemoteTool::Mosh, "host-a", &send_words, false);
+        assert!(mosh_send.contains(&"/model foo; id".to_owned()), "{mosh_send:?}");
     }
 
     #[test]

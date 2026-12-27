@@ -720,6 +720,8 @@ pub(crate) fn launch_argv(tool: Option<LauncherKind>) -> Vec<OsString> {
         }
         Some(LauncherKind::Codex) => vec![
             OsString::from("codex"),
+            OsString::from("-c"),
+            OsString::from("check_for_update_on_startup=false"),
             OsString::from("--ask-for-approval"),
             OsString::from("never"),
             OsString::from("--sandbox"),

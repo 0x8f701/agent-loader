@@ -33,7 +33,8 @@ pub(crate) fn run(options: LaunchOptions) -> Result<i32> {
     let mut failed = false;
     let mut counts = Vec::new();
     for &tool in &options.tools {
-        let name = window_name(tool, &mut counts);
+        let total = options.tools.iter().filter(|&&item| item == tool).count();
+        let name = window_name(tool, total, &mut counts);
         let prepared = (|| -> Result<NamedWindow> {
             let workdir = match &root {
                 Some(root) => create_worktree(root, &cwd, &name)?,
@@ -109,13 +110,18 @@ fn validate(options: &LaunchOptions) -> Result<()> {
     Ok(())
 }
 
-fn window_name(tool: LauncherKind, counts: &mut Vec<(LauncherKind, usize)>) -> String {
+fn window_name(tool: LauncherKind, total: usize, counts: &mut Vec<(LauncherKind, usize)>) -> String {
     let count = match counts.iter_mut().find(|(kind, _)| *kind == tool) {
         Some((_, count)) => { *count += 1; *count }
         None => { counts.push((tool, 1)); 1 }
     };
     let argv = crate::new::launch_argv(Some(tool));
-    format!("{}-{count}", argv[0].to_string_lossy())
+    let base = argv[0].to_string_lossy();
+    if total <= 1 {
+        base.into_owned()
+    } else {
+        format!("{base}-{count}")
+    }
 }
 
 fn validate_model_value(model: &str) -> Result<()> {
@@ -313,9 +319,9 @@ mod tests {
     #[test]
     fn repeated_tools_receive_stable_numbered_windows() {
         let mut counts = Vec::new();
-        assert_eq!(window_name(LauncherKind::Claude, &mut counts), "claude-1");
-        assert_eq!(window_name(LauncherKind::Pi, &mut counts), "pi-1");
-        assert_eq!(window_name(LauncherKind::Claude, &mut counts), "claude-2");
+        assert_eq!(window_name(LauncherKind::Claude, 2, &mut counts), "claude-1");
+        assert_eq!(window_name(LauncherKind::Pi, 1, &mut counts), "pi");
+        assert_eq!(window_name(LauncherKind::Claude, 2, &mut counts), "claude-2");
     }
 
     #[test]
