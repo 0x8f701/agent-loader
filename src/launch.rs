@@ -17,6 +17,7 @@ pub(crate) struct LaunchOptions {
     pub worktree: bool,
     pub tmux: bool,
     pub no_attach: bool,
+    pub model: Option<String>,
 }
 
 pub(crate) fn run(options: LaunchOptions) -> Result<i32> {
@@ -38,7 +39,13 @@ pub(crate) fn run(options: LaunchOptions) -> Result<i32> {
                 Some(root) => create_worktree(root, &cwd, &name)?,
                 None => cwd.clone(),
             };
-            let (spec, fallback) = commands(tool, options.continue_session, &home, &workdir)?;
+            let (spec, fallback) = commands(
+                tool,
+                options.continue_session,
+                options.model.as_deref(),
+                &home,
+                &workdir,
+            )?;
             Ok(NamedWindow { name: name.clone(), spec, fallback })
         })();
         match prepared {
@@ -72,8 +79,19 @@ fn validate(options: &LaunchOptions) -> Result<()> {
     }
     if options.continue_session {
         for (index, tool) in options.tools.iter().enumerate() {
+            if !crate::capabilities::descriptor(*tool).supports_continue {
+                bail!("al launch: --continue is unsupported for {}", tool.as_str());
+            }
             if options.tools[..index].contains(tool) {
                 bail!("al launch: --continue cannot repeat the same tool ({})", tool.as_str());
+            }
+        }
+    }
+    if let Some(model) = options.model.as_deref() {
+        validate_model_value(model)?;
+        for &tool in &options.tools {
+            if crate::capabilities::descriptor(tool).model_flag.is_none() {
+                bail!("al launch: --model is unsupported for {}", tool.as_str());
             }
         }
     }
@@ -100,18 +118,54 @@ fn window_name(tool: LauncherKind, counts: &mut Vec<(LauncherKind, usize)>) -> S
     format!("{}-{count}", argv[0].to_string_lossy())
 }
 
-fn commands(tool: LauncherKind, continuing: bool, home: &Path, cwd: &Path)
-    -> Result<(CommandSpec, Option<CommandSpec>)>
-{
+fn validate_model_value(model: &str) -> Result<()> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed != model {
+        bail!("al launch: --model must not be empty or have surrounding whitespace");
+    }
+    if model.starts_with('-') {
+        bail!("al launch: --model must not start with '-'");
+    }
+    if model.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || matches!(ch, '\\' | '\u{2028}' | '\u{2029}')
+    }) {
+        bail!("al launch: --model must not contain whitespace, backslashes, or control characters");
+    }
+    Ok(())
+}
+
+fn append_model_flag(spec: &mut CommandSpec, tool: LauncherKind, model: Option<&str>) {
+    let Some(model) = model else {
+        return;
+    };
+    let Some(flag) = crate::capabilities::descriptor(tool).model_flag else {
+        return;
+    };
+    spec.args.push(OsString::from(flag));
+    spec.args.push(OsString::from(model));
+}
+
+fn commands(
+    tool: LauncherKind,
+    continuing: bool,
+    model: Option<&str>,
+    home: &Path,
+    cwd: &Path,
+) -> Result<(CommandSpec, Option<CommandSpec>)> {
     if continuing {
         return match launcher::build_launcher(tool, &[], home, cwd)? {
             LaunchPlan::Command(mut spec) => {
                 spec.cwd = Some(cwd.to_owned());
+                append_model_flag(&mut spec, tool, model);
                 Ok((spec, None))
             }
             LaunchPlan::Fallback { mut primary, mut fallback } => {
                 primary.cwd = Some(cwd.to_owned());
                 fallback.cwd = Some(cwd.to_owned());
+                append_model_flag(&mut primary, tool, model);
+                append_model_flag(&mut fallback, tool, model);
                 Ok((primary, Some(fallback)))
             }
             _ => bail!("al launch: unexpected nonlocal continuation plan"),
@@ -124,6 +178,7 @@ fn commands(tool: LauncherKind, continuing: bool, home: &Path, cwd: &Path)
     if matches!(tool, LauncherKind::Droid | LauncherKind::Codex) {
         spec.env_remove.push(OsString::from("NO_COLOR"));
     }
+    append_model_flag(&mut spec, tool, model);
     Ok((spec, None))
 }
 
@@ -174,6 +229,10 @@ fn remote_argv(options: &LaunchOptions) -> Vec<&str> {
     if options.worktree { argv.push("--worktree"); }
     if options.tmux { argv.push("--tmux"); }
     if options.no_attach { argv.push("--no-attach"); }
+    if let Some(model) = options.model.as_deref() {
+        argv.push("--model");
+        argv.push(model);
+    }
     argv
 }
 
@@ -207,18 +266,40 @@ mod tests {
 
     fn options(tools: Vec<LauncherKind>) -> LaunchOptions {
         LaunchOptions { tools, continue_session: false, host: None, worktree: false,
-            tmux: true, no_attach: true }
+            tmux: true, no_attach: true, model: None }
     }
 
     #[test]
     fn continuation_preserves_fallback_and_sets_both_workdirs() {
         let cwd = Path::new("fixture-project");
-        let (primary, fallback) = commands(LauncherKind::Claude, true, Path::new("fixture-home"), cwd).unwrap();
+        let (primary, fallback) = commands(LauncherKind::Claude, true, None, Path::new("fixture-home"), cwd).unwrap();
         assert!(primary.args.iter().any(|arg| arg == "-c"));
         let fallback = fallback.unwrap();
         assert!(!fallback.args.iter().any(|arg| arg == "-c"));
         assert_eq!(primary.cwd.as_deref(), Some(cwd));
         assert_eq!(fallback.cwd.as_deref(), Some(cwd));
+    }
+
+    #[test]
+    fn model_flag_appends_to_supported_tools_and_rejects_unsupported() {
+        let (primary, fallback) = commands(
+            LauncherKind::Claude,
+            true,
+            Some("opus"),
+            Path::new("fixture-home"),
+            Path::new("fixture-project"),
+        )
+        .unwrap();
+        assert!(primary.args.ends_with(&[OsString::from("--model"), OsString::from("opus")]));
+        assert!(fallback.unwrap().args.ends_with(&[OsString::from("--model"), OsString::from("opus")]));
+
+        let mut droid_opts = options(vec![LauncherKind::Droid]);
+        droid_opts.model = Some("gpt-5".to_owned());
+        assert!(validate(&droid_opts).unwrap_err().to_string().contains("--model is unsupported"));
+
+        let mut web_opts = options(vec![LauncherKind::OpenCodeWeb]);
+        web_opts.continue_session = true;
+        assert!(validate(&web_opts).unwrap_err().to_string().contains("--continue is unsupported"));
     }
 
     #[test]
@@ -242,7 +323,7 @@ mod tests {
         for tool in [LauncherKind::Claude, LauncherKind::Codex, LauncherKind::Omp,
             LauncherKind::Pi, LauncherKind::Rpi, LauncherKind::Droid, LauncherKind::Grok,
             LauncherKind::Agent, LauncherKind::Antigravity, LauncherKind::OpenCode] {
-            let (spec, fallback) = commands(tool, false, Path::new("fixture-home"), Path::new("fixture-project")).unwrap();
+            let (spec, fallback) = commands(tool, false, None, Path::new("fixture-home"), Path::new("fixture-project")).unwrap();
             let expected = crate::new::launch_argv(Some(tool));
             assert_eq!(spec.program, expected[0]);
             assert_eq!(spec.args, expected[1..]);

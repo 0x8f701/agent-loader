@@ -104,6 +104,13 @@ pub enum Command {
     Supervise(SuperviseCli),
     /// Fit every local tmux window to the most recent client viewport size.
     Fit,
+    /// Report declarative launch and live-control capabilities for supported agent CLIs.
+    Capabilities(CapabilitiesArgs),
+    /// List available models for a supported agent CLI.
+    Models(ModelsArgs),
+    /// Switch the active model (and optionally effort/thinking level) in a live tmux agent pane.
+    #[command(name = "switch-model")]
+    SwitchModel(SwitchModelArgs),
     #[command(name = "__tmux-child", hide = true)]
     TmuxChild(TmuxChildArgs),
 }
@@ -426,6 +433,54 @@ pub struct LaunchArgs {
     /// Create the tmux session without attaching to it.
     #[arg(long, requires = "tmux")]
     pub no_attach: bool,
+    /// Start the launched agent(s) on a specific model (for tools that support `--model`).
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Args, Default, PartialEq, Eq)]
+pub struct CapabilitiesArgs {
+    /// Emit machine-readable JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+    /// Restrict output to one tool (`omlo`, `pilo`, `agyo`, ...).
+    #[arg(long, value_name = "TOOL", value_parser = crate::new::parse_launcher_tool)]
+    pub tool: Option<crate::launcher::LauncherKind>,
+    /// Include only interactive TUI coding agents (omits web-only launchers).
+    #[arg(long)]
+    pub tui_only: bool,
+}
+
+#[derive(Debug, Args, PartialEq, Eq)]
+pub struct ModelsArgs {
+    /// Coding agent tool (`pilo`, `rpilo`, `agyo`, `grolo`, `cclo`, `agentlo`, `oclo`, ...).
+    #[arg(value_name = "TOOL", value_parser = crate::new::parse_launcher_tool)]
+    pub tool: crate::launcher::LauncherKind,
+    /// Emit machine-readable JSON instead of plain lines.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args, PartialEq, Eq)]
+pub struct SwitchModelArgs {
+    /// Pane (`%12`), unique agent name, session, window, or cwd.
+    #[arg(value_name = "TARGET")]
+    pub target: String,
+    /// Model ID or alias to switch to. Omit to open the agent's interactive model picker.
+    #[arg(value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Optional reasoning effort / thinking level (when supported by the target agent).
+    #[arg(long, value_name = "LEVEL")]
+    pub effort: Option<String>,
+    /// Scope target resolution to this tmux session name.
+    #[arg(long, value_name = "NAME", value_parser = nonempty_session)]
+    pub session: Option<String>,
+    /// Machine hosting the live tmux pane. Omit for this machine.
+    #[arg(long = "host", value_parser = nonempty_host)]
+    pub host: Option<String>,
+    /// Emit machine-readable JSON result.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args, PartialEq, Eq)]
@@ -559,6 +614,9 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Watch(args) => dispatch_watch(args, "watch"),
         Command::Supervise(args) => dispatch_supervise(args),
         Command::Fit => dispatch_fit(),
+        Command::Capabilities(args) => dispatch_capabilities(args),
+        Command::Models(args) => dispatch_models(args),
+        Command::SwitchModel(args) => dispatch_switch_model(args),
         Command::TmuxChild(args) => dispatch_tmux_child(args),
     }
 }
@@ -1170,6 +1228,7 @@ fn dispatch_launch(args: LaunchArgs) -> anyhow::Result<()> {
         worktree: args.worktree,
         tmux: args.tmux,
         no_attach: args.no_attach,
+        model: args.model,
     })?)
 }
 
@@ -1245,6 +1304,45 @@ fn require_unix_live(command: &str) -> anyhow::Result<()> {
 fn dispatch_fit() -> anyhow::Result<()> {
     let windows = crate::tmux::fit_windows()?;
     write_stdout_line(&format!("fitted {windows} windows"))
+}
+
+fn dispatch_capabilities(args: CapabilitiesArgs) -> anyhow::Result<()> {
+    let home = home_dir()?;
+    let catalog = crate::capabilities::build_catalog(args.tool, args.tui_only, &home);
+    if args.json {
+        write_stdout_line(&serde_json::to_string(&catalog)?)
+    } else {
+        write_stdout(&crate::capabilities::format_catalog_table(&catalog))
+    }
+}
+
+fn dispatch_models(args: ModelsArgs) -> anyhow::Result<()> {
+    let home = home_dir()?;
+    let catalog = crate::capabilities::list_models(args.tool, &home)?;
+    if args.json {
+        write_stdout_line(&serde_json::to_string(&catalog)?)
+    } else {
+        write_stdout(&crate::capabilities::format_models_text(&catalog))
+    }
+}
+
+fn dispatch_switch_model(args: SwitchModelArgs) -> anyhow::Result<()> {
+    require_unix_live("switch-model")?;
+    let result = crate::live::run_switch_model(&crate::live::SwitchModelOptions {
+        host: args.host,
+        target: Some(args.target),
+        session: args.session,
+        model: args.model,
+        effort: args.effort,
+    })?;
+    if args.json {
+        write_stdout_line(&serde_json::to_string(&result)?)
+    } else {
+        write_stdout_line(&format!(
+            "switched {} ({} {}) via {}",
+            result.agent, result.session, result.pane, result.method
+        ))
+    }
 }
 
 fn dispatch_tmux_child(args: TmuxChildArgs) -> anyhow::Result<()> {

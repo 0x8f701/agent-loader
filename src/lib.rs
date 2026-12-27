@@ -17,6 +17,8 @@ pub mod relocate;
 pub mod sessions;
 
 #[cfg(feature = "cli")]
+pub(crate) mod capabilities;
+#[cfg(feature = "cli")]
 pub(crate) mod cli;
 #[cfg(feature = "cli")]
 pub(crate) mod launch;

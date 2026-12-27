@@ -309,6 +309,340 @@ pub struct DiffOptions {
     pub session: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchModelOptions {
+    pub host: Option<String>,
+    pub target: Option<String>,
+    pub session: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchModelResult {
+    pub ok: bool,
+    pub host: String,
+    pub session: String,
+    pub window: String,
+    pub pane: String,
+    pub target: String,
+    pub agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    pub method: String,
+    pub commands_sent: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SwitchModelPlan {
+    pub method: &'static str,
+    pub steps: Vec<SwitchModelStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SwitchModelStep {
+    pub text: String,
+    pub delay_before_ms: u64,
+    pub require_picker_open: bool,
+}
+
+const PICKER_POLL_INTERVAL_MS: u64 = 100;
+const PICKER_WAIT_ATTEMPTS: usize = 15;
+const FOLLOWUP_COMMAND_DELAY_MS: u64 = 250;
+
+pub(crate) fn plan_switch_model(
+    agent: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<SwitchModelPlan> {
+    if let Some(model) = model {
+        validate_live_token("model", model)?;
+    }
+    if let Some(effort) = effort {
+        validate_live_token("effort", effort)?;
+    }
+    let desc = crate::capabilities::descriptor_for_agent(agent)
+        .ok_or_else(|| anyhow::anyhow!("unsupported live agent {agent:?}"))?;
+
+    let mut steps = Vec::new();
+    let method: &'static str;
+
+    if let Some(effort_value) = effort {
+        if desc.effort_command.is_none() {
+            bail!(
+                "agent {agent} does not support live effort/thinking switching"
+            );
+        }
+        if model.is_none() {
+            let cmd = desc.effort_command.expect("checked");
+            steps.push(SwitchModelStep {
+                text: format!("{cmd} {effort_value}"),
+                delay_before_ms: 0,
+                require_picker_open: false,
+            });
+            return Ok(SwitchModelPlan {
+                method: "effort_command",
+                steps,
+            });
+        }
+    }
+
+    match desc.model_switch {
+        crate::capabilities::StaticModelSwitch::Unsupported => {
+            bail!("agent {agent} does not support live model switching");
+        }
+        crate::capabilities::StaticModelSwitch::SlashArg(command) => {
+            match model {
+                Some(model_value) => {
+                    method = "slash_arg";
+                    steps.push(SwitchModelStep {
+                        text: format!("{command} {model_value}"),
+                        delay_before_ms: 0,
+                        require_picker_open: false,
+                    });
+                }
+                None => {
+                    method = "slash_picker";
+                    steps.push(SwitchModelStep {
+                        text: command.to_owned(),
+                        delay_before_ms: 0,
+                        require_picker_open: false,
+                    });
+                }
+            }
+        }
+        crate::capabilities::StaticModelSwitch::SlashPicker(command) => {
+            match model {
+                Some(model_value) => {
+                    method = "slash_picker_filter";
+                    steps.push(SwitchModelStep {
+                        text: command.to_owned(),
+                        delay_before_ms: 0,
+                        require_picker_open: false,
+                    });
+                    steps.push(SwitchModelStep {
+                        text: model_value.to_owned(),
+                        delay_before_ms: PICKER_POLL_INTERVAL_MS,
+                        require_picker_open: true,
+                    });
+                }
+                None => {
+                    method = "slash_picker";
+                    steps.push(SwitchModelStep {
+                        text: command.to_owned(),
+                        delay_before_ms: 0,
+                        require_picker_open: false,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(effort_value) = effort {
+        let cmd = desc
+            .effort_command
+            .ok_or_else(|| anyhow::anyhow!("agent {agent} does not support live effort switching"))?;
+        steps.push(SwitchModelStep {
+            text: format!("{cmd} {effort_value}"),
+            delay_before_ms: FOLLOWUP_COMMAND_DELAY_MS,
+            require_picker_open: false,
+        });
+    }
+
+    Ok(SwitchModelPlan { method, steps })
+}
+
+fn validate_live_token(label: &str, value: &str) -> Result<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed != value {
+        bail!("{label} must not be empty or have surrounding whitespace");
+    }
+    if value.starts_with('-') {
+        bail!("{label} must not start with '-'");
+    }
+    if value.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || matches!(ch, '\\' | '\u{2028}' | '\u{2029}')
+    }) {
+        bail!("{label} must not contain whitespace, backslashes, or control characters");
+    }
+    Ok(())
+}
+
+fn is_web_only_live_agent(agent: &LiveAgent) -> bool {
+    let matches_web_prefix = |name: &str| {
+        name == "ocwo"
+            || name.starts_with("ocwo-")
+            || name == "dshwo"
+            || name.starts_with("dshwo-")
+            || name == "dshlo"
+            || name.starts_with("dshlo-")
+    };
+    matches_web_prefix(&agent.session) || matches_web_prefix(&agent.window)
+}
+
+fn capture_on_checked(host: &str, pane: &str) -> Result<String> {
+    let output = tmux_on(
+        host,
+        &[
+            "capture-pane",
+            "-p",
+            "-J",
+            "-S",
+            "-30",
+            "-E",
+            "-",
+            "-t",
+            pane,
+        ],
+    )?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "tmux capture-pane for {pane} failed: {}",
+            stderr.trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn is_model_picker_open(screen: &str) -> bool {
+    let tail = last_nonempty(screen, STRUCT_LINES);
+    if is_picker(&tail) {
+        return true;
+    }
+    let lowered = tail.to_ascii_lowercase();
+    [
+        "select model",
+        "switch model",
+        "enter to select",
+        "esc to cancel",
+        "esc to close",
+        "search models",
+    ]
+    .iter()
+    .any(|marker| lowered.contains(marker))
+}
+
+fn execute_switch_model_plan(
+    agent: &LiveAgent,
+    plan: &SwitchModelPlan,
+    mut capture: impl FnMut() -> Result<String>,
+    mut deliver_step: impl FnMut(&str) -> Result<()>,
+    mut sleep_ms: impl FnMut(u64),
+) -> Result<Vec<String>> {
+    if is_web_only_live_agent(agent) {
+        bail!(
+            "pane {} ({}) is a web-only launcher and does not support live TUI model switching",
+            agent.pane,
+            agent.session
+        );
+    }
+    let initial = capture().with_context(|| {
+        format!(
+            "capturing pane {} ({}) before switching model",
+            agent.pane, agent.agent
+        )
+    })?;
+    if initial.trim().is_empty() {
+        bail!(
+            "pane {} ({}) returned an empty capture; refusing to send model switch command",
+            agent.pane,
+            agent.agent
+        );
+    }
+    if is_model_picker_open(&initial) {
+        bail!(
+            "pane {} ({}) currently has an interactive picker open; dismiss it before switching models",
+            agent.pane,
+            agent.agent
+        );
+    }
+
+    let mut commands_sent = Vec::with_capacity(plan.steps.len());
+    for step in &plan.steps {
+        if step.require_picker_open {
+            let mut opened = false;
+            for _ in 0..PICKER_WAIT_ATTEMPTS {
+                sleep_ms(step.delay_before_ms);
+                let after = capture().with_context(|| {
+                    format!(
+                        "verifying model picker in pane {} after sending {:?}",
+                        agent.pane, commands_sent
+                    )
+                })?;
+                if is_model_picker_open(&after) {
+                    opened = true;
+                    break;
+                }
+            }
+            if !opened {
+                bail!(
+                    "model picker did not appear in pane {} ({}) after sending {:?}; refusing to type filter text",
+                    agent.pane,
+                    agent.agent,
+                    commands_sent
+                );
+            }
+        } else if step.delay_before_ms > 0 {
+            sleep_ms(step.delay_before_ms);
+        }
+        deliver_step(&step.text).with_context(|| {
+            if commands_sent.is_empty() {
+                format!("delivering {:?} to pane {}", step.text, agent.pane)
+            } else {
+                format!(
+                    "delivering {:?} to pane {} after already sending {:?}",
+                    step.text, agent.pane, commands_sent
+                )
+            }
+        })?;
+        commands_sent.push(step.text.clone());
+    }
+    Ok(commands_sent)
+}
+
+pub fn run_switch_model(options: &SwitchModelOptions) -> Result<SwitchModelResult> {
+    let host = options
+        .host
+        .as_deref()
+        .filter(|host| *host != "local")
+        .unwrap_or("local");
+    let agents = scan_host(host, GitMode::Off)?;
+    let agent = resolve_agent(&agents, options.target.as_deref(), options.session.as_deref())?;
+    let plan = plan_switch_model(
+        &agent.agent,
+        options.model.as_deref(),
+        options.effort.as_deref(),
+    )?;
+
+    leave_copy_mode(host, &agent.pane);
+    let commands_sent = execute_switch_model_plan(
+        agent,
+        &plan,
+        || capture_on_checked(host, &agent.pane),
+        |text| deliver_command(host, &agent.pane, text.as_bytes()),
+        |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+    )?;
+
+    Ok(SwitchModelResult {
+        ok: true,
+        host: host.to_owned(),
+        session: agent.session.clone(),
+        window: agent.window.clone(),
+        pane: agent.pane.clone(),
+        target: agent.target.clone(),
+        agent: agent.agent.clone(),
+        model: options.model.clone(),
+        effort: options.effort.clone(),
+        method: plan.method.to_owned(),
+        commands_sent,
+    })
+}
+
 pub fn run_list(options: &ListOptions) -> Result<()> {
     let mode = if options.diff {
         GitMode::Diff
@@ -1257,7 +1591,12 @@ fn attention_agent<'a>(agents: &[&'a LiveAgent]) -> Result<&'a LiveAgent> {
         })
 }
 
-fn deliver(host: &str, pane: &str, message: &[u8], submit: bool) -> Result<()> {
+fn deliver_with_enter_keys(
+    host: &str,
+    pane: &str,
+    message: &[u8],
+    enter_keys: &[&str],
+) -> Result<()> {
     if message.contains(&0) {
         bail!("message contains a NUL byte");
     }
@@ -1302,10 +1641,19 @@ fn deliver(host: &str, pane: &str, message: &[u8], submit: bool) -> Result<()> {
             String::from_utf8_lossy(&paste.stderr)
         );
     }
-    if submit {
-        send_keys(host, pane, &["C-m", "C-m"])?;
+    if !enter_keys.is_empty() {
+        send_keys(host, pane, enter_keys)?;
     }
     Ok(())
+}
+
+fn deliver(host: &str, pane: &str, message: &[u8], submit: bool) -> Result<()> {
+    let keys: &[&str] = if submit { &["C-m", "C-m"] } else { &[] };
+    deliver_with_enter_keys(host, pane, message, keys)
+}
+
+fn deliver_command(host: &str, pane: &str, command: &[u8]) -> Result<()> {
+    deliver_with_enter_keys(host, pane, command, &["C-m"])
 }
 
 fn tmux_on(host: &str, args: &[&str]) -> Result<std::process::Output> {
@@ -4404,6 +4752,153 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
         assert_eq!(create_host_aggregator("local", &["hook-target".into()]).unwrap(), "local-2");
         assert_eq!(window_names("=local-2"), names);
         drop(isolated);
+    }
+
+    #[test]
+    fn switch_model_plans_translate_per_agent_and_reject_invalid_inputs() {
+        let omp = plan_switch_model("omp", Some("cliproxy/grok-4"), Some("high")).unwrap();
+        assert_eq!(omp.method, "slash_arg");
+        assert_eq!(omp.steps.len(), 2);
+        assert_eq!(omp.steps[0].text, "/model cliproxy/grok-4");
+        assert_eq!(omp.steps[1].text, "/thinking high");
+
+        let claude = plan_switch_model("claude", Some("opus"), Some("high")).unwrap();
+        assert_eq!(claude.method, "slash_arg");
+        assert_eq!(claude.steps[0].text, "/model opus");
+        assert_eq!(claude.steps[1].text, "/effort high");
+
+        let effort_only = plan_switch_model("grok", None, Some("medium")).unwrap();
+        assert_eq!(effort_only.method, "effort_command");
+        assert_eq!(effort_only.steps.len(), 1);
+        assert_eq!(effort_only.steps[0].text, "/effort medium");
+
+        let opencode_picker = plan_switch_model("opencode", None, None).unwrap();
+        assert_eq!(opencode_picker.method, "slash_picker");
+        assert_eq!(opencode_picker.steps[0].text, "/models");
+
+        let opencode_filter = plan_switch_model("opencode", Some("opencode/claude-opus-5"), None).unwrap();
+        assert_eq!(opencode_filter.method, "slash_picker_filter");
+        assert_eq!(opencode_filter.steps.len(), 2);
+        assert_eq!(opencode_filter.steps[0].text, "/models");
+        assert_eq!(opencode_filter.steps[1].text, "opencode/claude-opus-5");
+
+        let droid_filter = plan_switch_model("droid", Some("opus"), None).unwrap();
+        assert_eq!(droid_filter.method, "slash_picker_filter");
+        assert_eq!(droid_filter.steps[0].text, "/model");
+        assert_eq!(droid_filter.steps[1].text, "opus");
+
+        assert!(plan_switch_model("dsh", Some("deepseek"), None).is_err());
+        assert!(plan_switch_model("codex", Some("gpt-5"), Some("high")).is_err());
+        assert!(plan_switch_model("omp", Some("bad\nline"), None).is_err());
+        assert!(plan_switch_model("omp", Some("   "), None).is_err());
+        assert!(plan_switch_model("omp", Some("opus /compact"), None).is_err());
+        assert!(plan_switch_model("omp", Some("-flag"), None).is_err());
+        assert!(plan_switch_model("omp", Some("opus\\"), None).is_err());
+        assert!(plan_switch_model("omp", Some("opus\u{2028}next"), None).is_err());
+    }
+
+    #[test]
+    fn execute_switch_model_enforces_capture_picker_and_web_guards() {
+        let mut agent = LiveAgent {
+            host: "local".to_owned(),
+            session: "oclo-demo".to_owned(),
+            window: "opencode".to_owned(),
+            pane: "%12".to_owned(),
+            target: "oclo-demo:0.0".to_owned(),
+            cwd: "/workspace/demo".to_owned(),
+            agent: "opencode".to_owned(),
+            branch: String::new(),
+            diff_summary: String::new(),
+            diff: None,
+            state: AgentState::Idle,
+            idle_secs: 0,
+            snippet: String::new(),
+        };
+        let plan = plan_switch_model("opencode", Some("opencode/claude-opus-5"), None).unwrap();
+
+        // Capture error fails closed without delivering.
+        let mut delivered = Vec::new();
+        let err = execute_switch_model_plan(
+            &agent,
+            &plan,
+            || bail!("pane vanished"),
+            |cmd| {
+                delivered.push(cmd.to_owned());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("capturing pane"));
+        assert!(delivered.is_empty());
+
+        // Picker already open fails closed.
+        let err = execute_switch_model_plan(
+            &agent,
+            &plan,
+            || Ok("Select model\n↑↓ to navigate · enter to select · esc to cancel".to_owned()),
+            |cmd| {
+                delivered.push(cmd.to_owned());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("interactive picker open"));
+        assert!(delivered.is_empty());
+
+        // Step 2 refuses to type filter if picker never opens, and reports step 1 was sent.
+        let mut delivered = Vec::new();
+        let err = execute_switch_model_plan(
+            &agent,
+            &plan,
+            || Ok("opencode prompt >".to_owned()),
+            |cmd| {
+                delivered.push(cmd.to_owned());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("model picker did not appear"));
+        assert!(err.to_string().contains("/models"));
+        assert_eq!(delivered, vec!["/models"]);
+
+        // Step 2 succeeds once capture confirms picker opened.
+        let mut delivered = Vec::new();
+        let mut calls = 0usize;
+        let sent = execute_switch_model_plan(
+            &agent,
+            &plan,
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Ok("opencode prompt >".to_owned())
+                } else {
+                    Ok("Models\n↑↓ to navigate · enter to select · esc to cancel".to_owned())
+                }
+            },
+            |cmd| {
+                delivered.push(cmd.to_owned());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(sent, vec!["/models", "opencode/claude-opus-5"]);
+        assert_eq!(delivered, sent);
+
+        // Web-only launcher pane is rejected.
+        agent.session = "ocwo-demo".to_owned();
+        let err = execute_switch_model_plan(
+            &agent,
+            &plan,
+            || Ok("listening on http://0.0.0.0:4096".to_owned()),
+            |_| Ok(()),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("web-only"));
     }
 
     static MEMORY_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());

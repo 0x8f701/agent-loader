@@ -86,6 +86,23 @@ pub enum LauncherKind {
 }
 
 impl LauncherKind {
+    pub const ALL: [Self; 14] = [
+        Self::Omp,
+        Self::Pi,
+        Self::Rpi,
+        Self::Antigravity,
+        Self::Grok,
+        Self::Claude,
+        Self::Codex,
+        Self::Droid,
+        Self::Agent,
+        Self::OpenCode,
+        Self::OpenCodeWeb,
+        Self::Dsh,
+        Self::DshTui,
+        Self::DshWeb,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Omp => "omlo",
@@ -1992,7 +2009,7 @@ fn pi_session_root_in(home: &Path, agent_dir: Option<&OsStr>) -> PathBuf {
         .join("sessions")
 }
 
-fn preferred_rpi_executable(home: &Path) -> OsString {
+pub(crate) fn preferred_rpi_executable(home: &Path) -> OsString {
     preferred_rpi_executable_in(home, env::var_os("PI_HOME").as_deref())
 }
 

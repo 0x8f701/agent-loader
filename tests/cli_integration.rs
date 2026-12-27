@@ -3867,3 +3867,83 @@ fn dsh_launcher_sessions_convert_open_fork_and_move_end_to_end() {
     let new_out = String::from_utf8_lossy(&planned_new.stdout);
     assert!(new_out.contains("dsh web"), "{new_out}");
 }
+
+#[cfg(unix)]
+#[test]
+fn capabilities_and_models_cli_report_structured_json() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempDir::new().unwrap();
+    let bin = home.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let agy_stub = bin.join("agy");
+    fs::write(
+        &agy_stub,
+        "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then\n  printf 'Fetching available models...\\ngemini-4-neon-high\\tGemini Neon (High)\\n'\nfi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&agy_stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+
+    let caps_out = run_with_env(
+        home.path(),
+        &["capabilities", "--json", "--tui-only"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(
+        caps_out.status.success(),
+        "al capabilities failed: {}",
+        String::from_utf8_lossy(&caps_out.stderr)
+    );
+    let caps: serde_json::Value = serde_json::from_slice(&caps_out.stdout).unwrap();
+    let tools = caps["tools"].as_array().expect("tools array");
+    assert!(tools.iter().all(|t| t["interactive_tui"] == true));
+    let agyo = tools.iter().find(|t| t["tool"] == "agyo").expect("agyo");
+    assert_eq!(agyo["installed"], true);
+    assert_eq!(agyo["launch"]["model_flag"], "--model");
+    assert_eq!(agyo["live_commands"]["model_switch"]["mode"], "slash_arg");
+    assert_eq!(agyo["live_commands"]["model_switch"]["command"], "/model");
+    let oclo = tools.iter().find(|t| t["tool"] == "oclo").expect("oclo");
+    assert_eq!(oclo["live_commands"]["model_switch"]["mode"], "slash_picker");
+    assert_eq!(oclo["live_commands"]["model_switch"]["command"], "/models");
+
+    let agy_models = run_with_env(
+        home.path(),
+        &["models", "agyo", "--json"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(
+        agy_models.status.success(),
+        "al models agyo failed: {}",
+        String::from_utf8_lossy(&agy_models.stderr)
+    );
+    let agy_json: serde_json::Value = serde_json::from_slice(&agy_models.stdout).unwrap();
+    assert_eq!(agy_json["source"], "cli");
+    assert_eq!(agy_json["models"][0]["id"], "gemini-4-neon-high");
+    assert_eq!(agy_json["models"][0]["label"], "Gemini Neon (High)");
+
+    let claude_models = run_with_env(
+        home.path(),
+        &["models", "cclo", "--json"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(claude_models.status.success());
+    let claude_json: serde_json::Value = serde_json::from_slice(&claude_models.stdout).unwrap();
+    assert_eq!(claude_json["source"], "aliases");
+    assert!(
+        claude_json["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "opus")
+    );
+
+    let bad_launch = run_with_env(
+        home.path(),
+        &["launch", "--tmux", "--no-attach", "--model", "gpt-5", "dolo"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(!bad_launch.status.success());
+    let err = String::from_utf8_lossy(&bad_launch.stderr);
+    assert!(err.contains("--model is unsupported"), "{err}");
+}
