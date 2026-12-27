@@ -13,7 +13,7 @@ use std::env;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -347,7 +347,11 @@ pub(crate) struct SwitchModelPlan {
 pub(crate) enum SwitchModelStepKind {
     Command(String),
     ConfirmIfPicker { required: bool },
-    FilterPicker(String),
+    FilterPicker {
+        requested: String,
+        filter: String,
+        provider: Option<String>,
+    },
     OpenCodeEffortPicker(Option<String>),
     CycleOmpThinking(String),
 }
@@ -361,8 +365,13 @@ pub(crate) struct SwitchModelStep {
 const PICKER_POLL_INTERVAL_MS: u64 = 100;
 const PICKER_WAIT_ATTEMPTS: usize = 15;
 const OPTIONAL_PICKER_WAIT_ATTEMPTS: usize = 8;
+const DROID_FOCUS_DELAY_MS: u64 = 150;
+const MAX_ESCAPE_DISMISS_ATTEMPTS: usize = 2;
 const FOLLOWUP_COMMAND_DELAY_MS: u64 = 300;
 const COMMAND_SUBMIT_DELAY_MS: u64 = 200;
+const COMMAND_SETTLE_DELAY_MS: u64 = 250;
+const COMMAND_ERROR_POLL_ATTEMPTS: usize = 2;
+const CLAUDE_MODEL_POLL_ATTEMPTS: usize = 4;
 const OMP_CYCLE_DELAY_MS: u64 = 300;
 const OMP_MAX_CYCLE_PRESSES: usize = 8;
 const OMP_STATUS_SCAN_LINES: usize = 4;
@@ -512,7 +521,11 @@ pub(crate) fn plan_switch_model(
                         delay_before_ms: 0,
                     });
                     steps.push(SwitchModelStep {
-                        kind: SwitchModelStepKind::FilterPicker(model_value.to_owned()),
+                        kind: SwitchModelStepKind::FilterPicker {
+                            requested: model_value.to_owned(),
+                            filter: model_value.to_owned(),
+                            provider: model_value.split_once('/').map(|(p, _)| p.to_owned()),
+                        },
                         delay_before_ms: PICKER_POLL_INTERVAL_MS,
                     });
                     if agent == "opencode" {
@@ -590,6 +603,7 @@ fn capture_on_checked(host: &str, pane: &str) -> Result<String> {
         host,
         &[
             "capture-pane",
+            "-e",
             "-p",
             "-J",
             "-S",
@@ -610,8 +624,350 @@ fn capture_on_checked(host: &str, pane: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn validate_resolved_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && !trimmed
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\\' | '\u{2028}' | '\u{2029}'))
+}
+
+fn cursor_picker_query(label: &str) -> String {
+    let cleaned = label.replace('\u{200b}', "");
+    let mut current = cleaned.trim().to_owned();
+    const SUFFIXES: &[&str] = &[
+        "extra high",
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "fast",
+        "thinking",
+        "1m",
+    ];
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let mut trimmed_any = false;
+        for suffix in SUFFIXES {
+            if let Some(prefix) = lower.strip_suffix(suffix) {
+                if prefix.ends_with(char::is_whitespace) {
+                    let cut = prefix.trim_end().len();
+                    if cut > 0 {
+                        current.truncate(cut);
+                        trimmed_any = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !trimmed_any {
+            break;
+        }
+    }
+    current
+}
+
+fn current_home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn lookup_catalog_entry(
+    kind: crate::launcher::LauncherKind,
+    requested: &str,
+    home: &Path,
+) -> Option<crate::capabilities::ModelEntry> {
+    let catalog = crate::capabilities::list_models(kind, home).ok()?;
+    catalog
+        .models
+        .iter()
+        .find(|entry| entry.id == requested)
+        .or_else(|| {
+            catalog
+                .models
+                .iter()
+                .find(|entry| entry.id.eq_ignore_ascii_case(requested))
+        })
+        .cloned()
+}
+
+fn resolve_switch_plan_with_entry(
+    agent: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    catalog_entry: Option<&crate::capabilities::ModelEntry>,
+) -> Result<SwitchModelPlan> {
+    let mut plan = plan_switch_model(agent, model, effort)?;
+    let (Some(_model_value), Some(entry)) = (model, catalog_entry) else {
+        return Ok(plan);
+    };
+    let Some(raw_label) = entry.label.as_deref() else {
+        if agent == "opencode" {
+            for step in &mut plan.steps {
+                if let SwitchModelStepKind::FilterPicker { provider, .. } = &mut step.kind {
+                    if provider.is_none() {
+                        *provider = entry.provider.clone();
+                    }
+                }
+            }
+        }
+        return Ok(plan);
+    };
+    let label = raw_label.replace('\u{200b}', "");
+    let label = label.trim();
+    if !validate_resolved_label(label) {
+        return Ok(plan);
+    }
+    match agent {
+        "opencode" | "droid" => {
+            for step in &mut plan.steps {
+                if let SwitchModelStepKind::FilterPicker {
+                    filter, provider, ..
+                } = &mut step.kind
+                {
+                    *filter = label.to_owned();
+                    if entry.provider.is_some() {
+                        *provider = entry.provider.clone();
+                    }
+                }
+            }
+        }
+        "agent" => {
+            let query = cursor_picker_query(label);
+            if validate_resolved_label(&query) {
+                for step in &mut plan.steps {
+                    if let SwitchModelStepKind::Command(cmd) = &mut step.kind {
+                        if cmd.starts_with("/model ") {
+                            *cmd = format!("/model {query}");
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(plan)
+}
+
+fn resolve_switch_plan_with_home(
+    agent: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    home: Option<&Path>,
+) -> Result<SwitchModelPlan> {
+    let kind = match agent {
+        "opencode" => Some(crate::launcher::LauncherKind::OpenCode),
+        "droid" => Some(crate::launcher::LauncherKind::Droid),
+        "agent" => Some(crate::launcher::LauncherKind::Agent),
+        _ => None,
+    };
+    let entry = match (kind, model, home) {
+        (Some(kind), Some(requested), Some(home)) => lookup_catalog_entry(kind, requested, home),
+        _ => None,
+    };
+    resolve_switch_plan_with_entry(agent, model, effort, entry.as_ref())
+}
+
+fn is_muted_256(code: u16) -> bool {
+    matches!(code, 8 | 59 | 102 | 238..=250)
+}
+
+fn is_muted_rgb(r: u16, g: u16, b: u16) -> bool {
+    if r > 255 || g > 255 || b > 255 {
+        return false;
+    }
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    max <= 160 && max - min <= 24
+}
+
+fn apply_color_subparams(sub: &[u16], muted_fg: &mut bool) {
+    match sub.first().copied() {
+        Some(5) => {
+            if let Some(color) = sub.get(1).copied() {
+                *muted_fg = is_muted_256(color);
+            }
+        }
+        Some(2) => {
+            let rgb = match sub.len() {
+                4 => Some((sub[1], sub[2], sub[3])),
+                5 => Some((sub[2], sub[3], sub[4])),
+                _ => None,
+            };
+            if let Some((r, g, b)) = rgb {
+                *muted_fg = is_muted_rgb(r, g, b);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_sgr_params(params: &str, dim: &mut bool, muted_fg: &mut bool) {
+    if params.is_empty() {
+        *dim = false;
+        *muted_fg = false;
+        return;
+    }
+    let fields: Vec<&str> = params.split(';').collect();
+    let mut i = 0usize;
+    while i < fields.len() {
+        let field = fields[i];
+        if field.is_empty() {
+            *dim = false;
+            *muted_fg = false;
+            i += 1;
+            continue;
+        }
+        if field.contains(':') {
+            let parts: Vec<u16> = field
+                .split(':')
+                .map(|part| part.parse::<u16>().unwrap_or(u16::MAX))
+                .collect();
+            if parts[0] == 38 {
+                apply_color_subparams(&parts[1..], muted_fg);
+            }
+            i += 1;
+            continue;
+        }
+        let code = field.parse::<u16>().unwrap_or(u16::MAX);
+        match code {
+            0 => {
+                *dim = false;
+                *muted_fg = false;
+            }
+            2 => *dim = true,
+            22 => *dim = false,
+            39 => *muted_fg = false,
+            90 => *muted_fg = true,
+            30..=37 | 91..=97 => *muted_fg = false,
+            38 => {
+                let kind = fields.get(i + 1).and_then(|s| s.parse::<u16>().ok());
+                match kind {
+                    Some(5) => {
+                        if let Some(color) = fields.get(i + 2).and_then(|s| s.parse::<u16>().ok()) {
+                            *muted_fg = is_muted_256(color);
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    Some(2) => {
+                        let r = fields.get(i + 2).and_then(|s| s.parse::<u16>().ok());
+                        let g = fields.get(i + 3).and_then(|s| s.parse::<u16>().ok());
+                        let b = fields.get(i + 4).and_then(|s| s.parse::<u16>().ok());
+                        if let (Some(r), Some(g), Some(b)) = (r, g, b) {
+                            *muted_fg = is_muted_rgb(r, g, b);
+                            i += 4;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            48 | 58 => match fields.get(i + 1).and_then(|s| s.parse::<u16>().ok()) {
+                Some(5) => i += 2,
+                Some(2) => i += 4,
+                _ => {}
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn skip_escape_sequence(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    mut on_sgr: impl FnMut(&str),
+) {
+    match chars.peek().copied() {
+        Some('[') => {
+            chars.next();
+            let mut params = String::new();
+            while let Some(ch) = chars.next() {
+                if ('\u{40}'..='\u{7e}').contains(&ch) {
+                    if ch == 'm' {
+                        on_sgr(&params);
+                    }
+                    break;
+                }
+                params.push(ch);
+            }
+        }
+        Some(']') => {
+            chars.next();
+            while let Some(ch) = chars.next() {
+                if ch == '\u{07}' {
+                    break;
+                }
+                if ch == '\u{1b}' && chars.peek() == Some(&'\\') {
+                    chars.next();
+                    break;
+                }
+            }
+        }
+        Some(_) => {
+            chars.next();
+        }
+        None => {}
+    }
+}
+
+fn strip_ansi_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            skip_escape_sequence(&mut chars, |_| {});
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn visible_non_ghost_slice(ansi_line: &str, skip_chars: usize, end_chars: usize) -> String {
+    let mut out = String::new();
+    let mut dim = false;
+    let mut muted_fg = false;
+    let mut visible_idx = 0usize;
+    let mut chars = ansi_line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            skip_escape_sequence(&mut chars, |params| {
+                apply_sgr_params(params, &mut dim, &mut muted_fg);
+            });
+            continue;
+        }
+        if visible_idx >= skip_chars && visible_idx < end_chars && !dim && !muted_fg {
+            out.push(ch);
+        }
+        visible_idx += 1;
+    }
+    out
+}
+
+fn is_cursor_picker_line(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix('❯')
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
+fn is_dismissible_banner_line(line: &str) -> bool {
+    line.to_ascii_lowercase().contains("esc to dismiss")
+}
+
+fn picker_relevant_lines(screen: &str) -> Vec<String> {
+    last_nonempty_lines(screen, STRUCT_LINES)
+        .into_iter()
+        .filter(|line| !is_dismissible_banner_line(line))
+        .collect()
+}
+
 fn is_model_picker_open(screen: &str) -> bool {
-    let tail = last_nonempty(screen, STRUCT_LINES);
+    let tail = picker_relevant_lines(screen).join("\n");
     if is_picker(&tail) {
         return true;
     }
@@ -622,7 +978,8 @@ fn is_model_picker_open(screen: &str) -> bool {
 }
 
 fn is_explicit_picker_screen(screen: &str) -> bool {
-    let tail = last_nonempty(screen, STRUCT_LINES);
+    let lines = picker_relevant_lines(screen);
+    let tail = lines.join("\n");
     if tail.contains('⎋') {
         return true;
     }
@@ -633,22 +990,223 @@ fn is_explicit_picker_screen(screen: &str) -> bool {
     {
         return true;
     }
-    tail.lines()
-        .filter(|line| line.trim_start().starts_with("❯ "))
-        .count()
-        >= 2
+    lines
+        .windows(2)
+        .any(|pair| is_cursor_picker_line(&pair[0]) && is_cursor_picker_line(&pair[1]))
 }
 
-fn has_non_prompt_picker_indicator(screen: &str) -> bool {
+fn has_non_prompt_picker_indicator(agent: &str, screen: &str) -> bool {
     if is_explicit_picker_screen(screen) {
         return true;
     }
-    let tail = last_nonempty(screen, STRUCT_LINES);
-    tail.lines().any(|line| {
-        line.trim_start()
-            .strip_prefix("❯ ")
-            .is_some_and(|rest| !is_prompt_placeholder(rest))
-    })
+    for line in picker_relevant_lines(screen).into_iter().rev() {
+        if let PromptLineMatch::Prompt(draft) = match_prompt_line(agent, &line) {
+            if draft.is_empty() || is_prompt_placeholder(draft) {
+                return false;
+            }
+        }
+        if line
+            .trim_start()
+            .strip_prefix('❯')
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace) && !is_prompt_placeholder(rest))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_droid_effort_picker_open(screen: &str) -> bool {
+    let lowered = last_nonempty(screen, STRUCT_LINES).to_ascii_lowercase();
+    lowered.contains("use ↑↓ to navigate") && lowered.contains("esc or q to go back")
+}
+
+fn is_any_picker_open(screen: &str) -> bool {
+    is_model_picker_open(screen)
+        || is_opencode_effort_picker_open(screen)
+        || is_droid_effort_picker_open(screen)
+}
+
+fn opencode_picker_has_match(screen: &str, filter: &str, provider: Option<&str>) -> bool {
+    let lower_screen = screen.to_ascii_lowercase();
+    if lower_screen.contains("(no matches)")
+        || lower_screen.contains("no models found")
+        || lower_screen.contains("no results")
+    {
+        return false;
+    }
+    let needle = filter.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let mut rows = Vec::new();
+    let mut saw_header = false;
+    let mut skipped_search_echo = false;
+    for line in last_nonempty_lines(screen, 24) {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !saw_header {
+            if lower.contains("select model") || lower == "models" || lower == "search" {
+                saw_header = true;
+            }
+            continue;
+        }
+        if lower.contains("connect provider")
+            || lower.contains("favorite ctrl+f")
+            || lower.contains("tab agents")
+            || lower.contains("ctrl+p commands")
+        {
+            break;
+        }
+        let stripped = trimmed
+            .trim_start_matches(|ch: char| {
+                matches!(ch, '┃' | '│' | '•' | '●' | '○' | '>' | '›' | '▸' | '❯' | '*')
+                    || ch.is_whitespace()
+            })
+            .trim();
+        let row_lower = stripped.to_ascii_lowercase();
+        if row_lower.is_empty()
+            || row_lower == "search"
+            || row_lower == "ask"
+            || row_lower == "build"
+            || row_lower.starts_with("build · ")
+        {
+            continue;
+        }
+        if !skipped_search_echo && row_lower == needle {
+            skipped_search_echo = true;
+            continue;
+        }
+        rows.push(row_lower);
+    }
+    let Some(first_match) = rows.iter().find(|row| row.contains(&needle)) else {
+        return false;
+    };
+    match provider.map(|p| p.trim().to_ascii_lowercase()) {
+        Some(prov) if !prov.is_empty() => {
+            let after_needle = first_match
+                .split_once(&needle)
+                .map(|(_, tail)| tail.trim())
+                .unwrap_or("");
+            if after_needle.is_empty() {
+                needle.starts_with(&format!("{prov}/"))
+            } else {
+                after_needle.contains(&prov)
+            }
+        }
+        _ => true,
+    }
+}
+
+fn droid_picker_has_match(screen: &str, filter: &str) -> bool {
+    let lower_screen = screen.to_ascii_lowercase();
+    if lower_screen.contains("(no matches)")
+        || lower_screen.contains("no models found")
+        || lower_screen.contains("no matching")
+        || lower_screen.contains("0 models")
+    {
+        return false;
+    }
+    let needle = filter.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let mut skipped_search_echo = false;
+    for line in last_nonempty_lines(screen, 24) {
+        let stripped = line
+            .trim()
+            .trim_start_matches(|ch: char| {
+                matches!(ch, '┃' | '│' | '•' | '●' | '○' | '>' | '›' | '▸' | '❯' | '*')
+                    || ch.is_whitespace()
+            })
+            .trim_end_matches(|ch: char| matches!(ch, '┃' | '│') || ch.is_whitespace());
+        let lower = stripped.to_ascii_lowercase();
+        if lower.is_empty()
+            || lower.contains("type search")
+            || lower.contains("↑↓ focus list")
+            || lower.contains("enter select")
+            || lower.contains("tab switch")
+            || lower.contains("esc cancel")
+            || lower.contains("select model")
+            || lower.contains("use ↑↓ to navigate")
+        {
+            continue;
+        }
+        if !skipped_search_echo && lower == needle {
+            skipped_search_echo = true;
+            continue;
+        }
+        if lower.contains(&needle) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_pi_footer_model(screen: &str) -> Option<(Option<String>, String)> {
+    for line in last_nonempty_lines(screen, 4).into_iter().rev() {
+        let Some((before_bullet, _)) = line.rsplit_once('•') else {
+            continue;
+        };
+        let before_bullet = before_bullet.trim_end();
+        let Some(open_idx) = before_bullet.rfind('(') else {
+            continue;
+        };
+        let after_open = &before_bullet[open_idx + 1..];
+        let Some((provider, rest)) = after_open.split_once(')') else {
+            continue;
+        };
+        let model = rest.trim();
+        let provider = provider.trim();
+        if model.is_empty() || model.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let provider = (!provider.is_empty()).then(|| provider.to_owned());
+        return Some((provider, model.to_owned()));
+    }
+    None
+}
+
+fn pi_footer_matches_requested(footer: &(Option<String>, String), requested: &str) -> bool {
+    let requested = requested.trim();
+    if let Some((req_prov, req_model)) = requested.split_once('/') {
+        footer.1.eq_ignore_ascii_case(req_model)
+            && footer
+                .0
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(req_prov))
+    } else {
+        footer.1.eq_ignore_ascii_case(requested)
+    }
+}
+
+fn dismiss_picker_with_escape(
+    pane: &str,
+    commands_sent: &mut Vec<String>,
+    capture: &mut impl FnMut() -> Result<String>,
+    press_key: &mut impl FnMut(&str) -> Result<()>,
+    sleep_ms: &mut impl FnMut(u64),
+) -> Result<()> {
+    for _ in 0..MAX_ESCAPE_DISMISS_ATTEMPTS {
+        press_key("Escape").with_context(|| {
+            format!(
+                "dismissing open picker in pane {} after sending {:?}",
+                pane, commands_sent
+            )
+        })?;
+        commands_sent.push("Escape".to_owned());
+        sleep_ms(PICKER_POLL_INTERVAL_MS);
+        let after = capture().with_context(|| {
+            format!(
+                "verifying picker dismissal in pane {} after sending {:?}",
+                pane, commands_sent
+            )
+        })?;
+        if !is_any_picker_open(&strip_ansi_escapes(&after)) {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 fn is_opencode_effort_picker_open(screen: &str) -> bool {
@@ -734,16 +1292,22 @@ fn parse_omp_status_line_line(line: &str) -> Option<char> {
 }
 
 fn parse_omp_status_line_effort(screen: &str) -> Option<char> {
-    for line in last_nonempty_lines(screen, OMP_STATUS_SCAN_LINES)
-        .into_iter()
-        .rev()
-    {
+    let lines = last_nonempty_lines(screen, OMP_STATUS_SCAN_LINES);
+    let mut saw_footer_line = false;
+    for (idx, line) in lines.iter().enumerate().rev() {
         if line.trim_start().starts_with("╰─") {
+            if saw_footer_line {
+                return None;
+            }
+            if idx > 0 {
+                return parse_omp_status_line_line(&lines[idx - 1]);
+            }
             return None;
         }
-        if let Some(glyph) = parse_omp_status_line_line(&line) {
+        if let Some(glyph) = parse_omp_status_line_line(line) {
             return Some(glyph);
         }
+        saw_footer_line = true;
     }
     None
 }
@@ -814,9 +1378,15 @@ fn match_prompt_line<'a>(agent: &str, line: &'a str) -> PromptLineMatch<'a> {
             if trimmed.starts_with(['─', '━', '═']) && is_box_rule_chars(trimmed) {
                 return PromptLineMatch::HorizontalRule;
             }
-            match strip_spaced_prompt_prefix(line, '❯')
-                .or_else(|| strip_spaced_prompt_prefix(line, '›'))
-                .or_else(|| strip_spaced_prompt_prefix(line, '>'))
+            let candidate = if matches!(agent, "droid" | "grok") && trimmed_start.starts_with('│') {
+                let rest = trimmed_start.strip_prefix('│').unwrap_or(trimmed_start);
+                rest.trim_end().strip_suffix('│').unwrap_or(rest)
+            } else {
+                line
+            };
+            match strip_spaced_prompt_prefix(candidate, '❯')
+                .or_else(|| strip_spaced_prompt_prefix(candidate, '›'))
+                .or_else(|| strip_spaced_prompt_prefix(candidate, '>'))
             {
                 Some(rest) => PromptLineMatch::Prompt(rest.trim()),
                 None => PromptLineMatch::NoMatch,
@@ -865,11 +1435,15 @@ fn is_prompt_placeholder(text: &str) -> bool {
     let normalized = without_hint
         .trim_end_matches(|ch| matches!(ch, '.' | '…'))
         .trim();
+    if normalized.starts_with("try \"") && normalized.ends_with('"') {
+        return true;
+    }
     matches!(
         normalized,
         "" | "type a message"
             | "type your message"
             | "ask anything"
+            | "ask codex to do anything"
             | "ask a question"
             | "ask anything, @ to add context, / for commands"
             | "message"
@@ -879,6 +1453,7 @@ fn is_prompt_placeholder(text: &str) -> bool {
             | "enter prompt"
             | "add a follow-up"
             | "add a followup"
+            | "plan, search, build anything"
             | "type a message or /help"
             | "type a prompt"
             | "what can i help you with?"
@@ -891,7 +1466,7 @@ fn is_prompt_footer_chrome(line: &str) -> bool {
         return true;
     }
     let trimmed = line.trim();
-    if trimmed.contains('📁') {
+    if trimmed.contains('📁') || trimmed.contains(" · /") || trimmed.contains(" · ~/") {
         return true;
     }
     let folded = trimmed.to_ascii_lowercase();
@@ -905,27 +1480,73 @@ fn is_prompt_footer_chrome(line: &str) -> bool {
         || folded.contains("% context")
 }
 
+fn last_nonempty_ansi_pairs(screen: &str, count: usize) -> Vec<(&str, String)> {
+    let mut pairs: Vec<(&str, String)> = screen
+        .lines()
+        .filter_map(|raw| {
+            let plain = strip_ansi_escapes(raw);
+            if plain.trim().is_empty() {
+                None
+            } else {
+                Some((raw, plain))
+            }
+        })
+        .rev()
+        .take(count)
+        .collect();
+    pairs.reverse();
+    pairs
+}
+
 fn detect_populated_prompt_draft(agent: &str, screen: &str) -> Option<String> {
     let is_omp_family = matches!(agent, "omp" | "pi" | "rpi");
     let mut pending_lines = Vec::new();
     let mut in_omp_box = false;
     let mut saw_bottom_rule = false;
 
-    for line in last_nonempty_lines(screen, PROMPT_SCAN_LINES)
+    for (raw_line, plain_line) in last_nonempty_ansi_pairs(screen, PROMPT_SCAN_LINES)
         .into_iter()
         .rev()
     {
         if in_omp_box {
-            if let Some(inner) = omp_box_row_text(&line) {
+            if omp_box_row_text(&plain_line).is_some() {
+                let leading_ws = plain_line.chars().take_while(|ch| ch.is_whitespace()).count();
+                let end_col = plain_line.trim_end().chars().count().saturating_sub(1);
+                let inner = visible_non_ghost_slice(raw_line, leading_ws + 1, end_col);
+                let inner = inner.trim();
                 if !inner.is_empty() && !is_prompt_placeholder(inner) {
                     pending_lines.push(inner.to_owned());
                 }
                 continue;
             }
         }
-        match match_prompt_line(agent, &line) {
-            PromptLineMatch::Prompt(draft) => {
-                return join_draft_lines(Some(draft), &pending_lines);
+        match match_prompt_line(agent, &plain_line) {
+            PromptLineMatch::Prompt(plain_draft) => {
+                if plain_draft.is_empty() || is_prompt_placeholder(plain_draft) {
+                    return join_draft_lines(Some(""), &pending_lines);
+                }
+                let leading_ws = plain_line.chars().take_while(|ch| ch.is_whitespace()).count();
+                let box_prefix = if matches!(agent, "droid" | "grok") {
+                    if let Some(after_bar) = plain_line.trim_start().strip_prefix('│') {
+                        1 + after_bar.chars().take_while(|ch| ch.is_whitespace()).count()
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let prefix_chars = if is_omp_family { 2 } else { 1 };
+                let end_col = if box_prefix > 0 && plain_line.trim_end().ends_with('│') {
+                    plain_line.trim_end().chars().count().saturating_sub(1)
+                } else {
+                    usize::MAX
+                };
+                let visible = visible_non_ghost_slice(
+                    raw_line,
+                    leading_ws + box_prefix + prefix_chars,
+                    end_col,
+                );
+                return join_draft_lines(Some(visible.trim()), &pending_lines);
             }
             PromptLineMatch::TopBorder => {
                 return if in_omp_box {
@@ -942,12 +1563,16 @@ fn detect_populated_prompt_draft(agent: &str, screen: &str) -> Option<String> {
                 saw_bottom_rule = true;
             }
             PromptLineMatch::NoMatch => {
-                if pending_lines.is_empty() && !in_omp_box && is_prompt_footer_chrome(&line) {
+                if pending_lines.is_empty() && !in_omp_box && is_prompt_footer_chrome(&plain_line) {
                     continue;
                 }
-                let is_indented = line.starts_with(char::is_whitespace);
+                if agent == "agent" && pending_lines.is_empty() {
+                    continue;
+                }
+                let is_indented = plain_line.starts_with(char::is_whitespace);
                 if is_indented || saw_bottom_rule || (is_omp_family && !in_omp_box) {
-                    let trimmed = line.trim();
+                    let visible = visible_non_ghost_slice(raw_line, 0, usize::MAX);
+                    let trimmed = visible.trim();
                     if !trimmed.is_empty() {
                         pending_lines.push(trimmed.to_owned());
                     }
@@ -962,6 +1587,98 @@ fn detect_populated_prompt_draft(agent: &str, screen: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn command_still_in_prompt(agent: &str, screen: &str, command: &str) -> bool {
+    let target = command.trim();
+    if target.is_empty() {
+        return false;
+    }
+    if detect_populated_prompt_draft(agent, screen)
+        .is_some_and(|draft| draft.lines().any(|line| line.trim() == target))
+    {
+        return true;
+    }
+    let mut in_rule_box = false;
+    for line in last_nonempty_lines(screen, PROMPT_SCAN_LINES).into_iter().rev() {
+        let trimmed = line.trim();
+        if trimmed.starts_with(['─', '━', '═']) && is_box_rule_chars(trimmed) {
+            if in_rule_box {
+                return false;
+            }
+            in_rule_box = true;
+            continue;
+        }
+        if in_rule_box && trimmed == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_switch_error_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let unprefixed = trimmed
+        .trim_start_matches(|ch: char| matches!(ch, '❯' | '›' | '>' | '╰' | '─') || ch.is_whitespace());
+    if unprefixed.starts_with('/') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("unknown model:")
+        || lower.contains("unknown model ")
+        || lower.contains("cannot switch model:")
+        || lower.contains("invalid model")
+        || lower.contains("is unavailable")
+        || lower.contains("model not found")
+        || lower.contains("invalid effort")
+        || lower.contains("invalid thinking")
+        || lower.contains("unknown effort")
+        || lower.contains("unknown thinking")
+        || lower.contains("model not changed")
+        || lower.contains("unknown provider for model")
+        || (lower.contains("model") && lower.contains(" not found"))
+}
+
+fn has_new_line_containing(before: &str, after: &str, needle: &str) -> bool {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for line in before.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        *counts.entry(line).or_insert(0) += 1;
+    }
+    let needle_lower = needle.to_ascii_lowercase();
+    for line in after.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(count) = counts.get_mut(line) {
+            if *count > 0 {
+                *count -= 1;
+                continue;
+            }
+        }
+        if line.to_ascii_lowercase().contains(&needle_lower) {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_new_switch_error(before: &str, after: &str) -> Option<String> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for line in before.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        *counts.entry(line).or_insert(0) += 1;
+    }
+    for line in after.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(count) = counts.get_mut(line) {
+            if *count > 0 {
+                *count -= 1;
+                continue;
+            }
+        }
+        if is_switch_error_line(line) {
+            return Some(line.to_owned());
+        }
+    }
+    None
 }
 
 struct PaneSwitchLock {
@@ -1239,6 +1956,7 @@ fn execute_switch_model_plan(
     plan: &SwitchModelPlan,
     mut capture: impl FnMut() -> Result<String>,
     mut deliver_step: impl FnMut(&str) -> Result<()>,
+    mut type_text: impl FnMut(&str) -> Result<()>,
     mut press_key: impl FnMut(&str) -> Result<()>,
     mut sleep_ms: impl FnMut(u64),
 ) -> Result<Vec<String>> {
@@ -1255,28 +1973,34 @@ fn execute_switch_model_plan(
             agent.pane, agent.agent
         )
     })?;
-    if initial.trim().is_empty() {
+    let plain_initial = strip_ansi_escapes(&initial);
+    if plain_initial.trim().is_empty() {
         bail!(
             "pane {} ({}) returned an empty capture; refusing to send model switch command",
             agent.pane,
             agent.agent
         );
     }
-    if is_explicit_picker_screen(&initial) {
+    if is_explicit_picker_screen(&plain_initial) {
         bail!(
             "pane {} ({}) currently has an interactive picker open; dismiss it before switching models",
             agent.pane,
             agent.agent
         );
     }
-    if detect_populated_prompt_draft(&agent.agent, &initial).is_some() {
+    let is_cycle_only = !plan.steps.is_empty()
+        && plan
+            .steps
+            .iter()
+            .all(|step| matches!(step.kind, SwitchModelStepKind::CycleOmpThinking(_)));
+    if !is_cycle_only && detect_populated_prompt_draft(&agent.agent, &initial).is_some() {
         bail!(
             "pane prompt already contains an unsent draft; clear or submit it before switching model (pane {} {})",
             agent.pane,
             agent.agent
         );
     }
-    if has_non_prompt_picker_indicator(&initial) {
+    if has_non_prompt_picker_indicator(&agent.agent, &plain_initial) {
         bail!(
             "pane {} ({}) currently has an interactive picker open; dismiss it before switching models",
             agent.pane,
@@ -1284,6 +2008,8 @@ fn execute_switch_model_plan(
         );
     }
 
+    let mut plain_before_cmd = plain_initial.clone();
+    let mut pi_expected_model: Option<String> = None;
     let mut commands_sent = Vec::with_capacity(plan.steps.len());
     for step in &plan.steps {
         match &step.kind {
@@ -1302,6 +2028,138 @@ fn execute_switch_model_plan(
                     }
                 })?;
                 commands_sent.push(text.clone());
+
+                if agent.agent == "pi" {
+                    if let Some(req) = text.strip_prefix("/model ") {
+                        let req = req.trim();
+                        if !req.is_empty() {
+                            pi_expected_model = Some(req.to_owned());
+                        }
+                    }
+                }
+
+                if text.starts_with('/') && text.contains(' ') {
+                    let is_claude_model = agent.agent == "claude" && text.starts_with("/model ");
+                    let poll_attempts = if is_claude_model {
+                        CLAUDE_MODEL_POLL_ATTEMPTS
+                    } else {
+                        COMMAND_ERROR_POLL_ATTEMPTS
+                    };
+                    let mut enter_retried = false;
+                    for attempt in 0..poll_attempts {
+                        sleep_ms(COMMAND_SETTLE_DELAY_MS);
+                        let after = capture().with_context(|| {
+                            format!(
+                                "verifying command {:?} in pane {} after sending {:?}",
+                                text, agent.pane, commands_sent
+                            )
+                        })?;
+                        let plain_after = strip_ansi_escapes(&after);
+                        if command_still_in_prompt(&agent.agent, &plain_after, text) {
+                            if enter_retried {
+                                bail!(
+                                    "command {:?} remained unsubmitted in pane {} ({}) prompt after retry",
+                                    text,
+                                    agent.pane,
+                                    agent.agent
+                                );
+                            }
+                            press_key("C-m").with_context(|| {
+                                format!(
+                                    "resubmitting {:?} in pane {} after it stayed in prompt",
+                                    text, agent.pane
+                                )
+                            })?;
+                            commands_sent.push("C-m".to_owned());
+                            enter_retried = true;
+                            sleep_ms(COMMAND_SETTLE_DELAY_MS);
+                            let retry_after = capture().with_context(|| {
+                                format!(
+                                    "verifying resubmitted command {:?} in pane {}",
+                                    text, agent.pane
+                                )
+                            })?;
+                            let plain_retry = strip_ansi_escapes(&retry_after);
+                            if command_still_in_prompt(&agent.agent, &plain_retry, text) {
+                                bail!(
+                                    "command {:?} remained unsubmitted in pane {} ({}) prompt after retry",
+                                    text,
+                                    agent.pane,
+                                    agent.agent
+                                );
+                            }
+                            if let Some(err_line) =
+                                detect_new_switch_error(&plain_before_cmd, &plain_retry)
+                            {
+                                bail!(
+                                    "command {:?} rejected by {} in pane {}: {}",
+                                    text,
+                                    agent.agent,
+                                    agent.pane,
+                                    err_line
+                                );
+                            }
+                            if agent.agent == "agent"
+                                && plain_retry.to_ascii_lowercase().contains("(no matches)")
+                            {
+                                dismiss_picker_with_escape(
+                                    &agent.pane,
+                                    &mut commands_sent,
+                                    &mut capture,
+                                    &mut press_key,
+                                    &mut sleep_ms,
+                                )?;
+                                bail!(
+                                    "model command {:?} had no matches in pane {} (agent); dismissed picker",
+                                    text,
+                                    agent.pane
+                                );
+                            }
+                            plain_before_cmd = plain_retry;
+                            continue;
+                        }
+                        if agent.agent == "agent"
+                            && plain_after.to_ascii_lowercase().contains("(no matches)")
+                        {
+                            dismiss_picker_with_escape(
+                                &agent.pane,
+                                &mut commands_sent,
+                                &mut capture,
+                                &mut press_key,
+                                &mut sleep_ms,
+                            )?;
+                            bail!(
+                                "model command {:?} had no matches in pane {} (agent); dismissed picker",
+                                text,
+                                agent.pane
+                            );
+                        }
+                        if let Some(err_line) =
+                            detect_new_switch_error(&plain_before_cmd, &plain_after)
+                        {
+                            bail!(
+                                "command {:?} rejected by {} in pane {}: {}",
+                                text,
+                                agent.agent,
+                                agent.pane,
+                                err_line
+                            );
+                        }
+                        if is_claude_model
+                            && has_new_line_containing(
+                                &plain_before_cmd,
+                                &plain_after,
+                                "set model to",
+                            )
+                        {
+                            plain_before_cmd = plain_after;
+                            break;
+                        }
+                        if attempt + 1 == poll_attempts {
+                            plain_before_cmd = plain_after;
+                        }
+                    }
+                }
             }
             SwitchModelStepKind::ConfirmIfPicker { required } => {
                 let attempts = if *required {
@@ -1310,6 +2168,7 @@ fn execute_switch_model_plan(
                     OPTIONAL_PICKER_WAIT_ATTEMPTS
                 };
                 let mut opened = false;
+                let mut last_plain = String::new();
                 for _ in 0..attempts {
                     sleep_ms(step.delay_before_ms);
                     let after = capture().with_context(|| {
@@ -1318,12 +2177,28 @@ fn execute_switch_model_plan(
                             agent.pane, commands_sent
                         )
                     })?;
-                    if is_model_picker_open(&after) {
+                    last_plain = strip_ansi_escapes(&after);
+                    if is_model_picker_open(&last_plain) {
                         opened = true;
                         break;
                     }
                 }
                 if opened {
+                    if agent.agent == "agent"
+                        && last_plain.to_ascii_lowercase().contains("(no matches)")
+                    {
+                        dismiss_picker_with_escape(
+                            &agent.pane,
+                            &mut commands_sent,
+                            &mut capture,
+                            &mut press_key,
+                            &mut sleep_ms,
+                        )?;
+                        bail!(
+                            "model picker had no matches in pane {} (agent); dismissed picker",
+                            agent.pane
+                        );
+                    }
                     press_key("C-m").with_context(|| {
                         format!(
                             "confirming picker selection in pane {} after sending {:?}",
@@ -1331,6 +2206,37 @@ fn execute_switch_model_plan(
                         )
                     })?;
                     commands_sent.push("C-m".to_owned());
+                    sleep_ms(COMMAND_SETTLE_DELAY_MS);
+                    let after = capture().with_context(|| {
+                        format!(
+                            "verifying picker closed in pane {} after sending {:?}",
+                            agent.pane, commands_sent
+                        )
+                    })?;
+                    let plain_after = strip_ansi_escapes(&after);
+                    if agent.agent == "agent" && is_model_picker_open(&plain_after) {
+                        dismiss_picker_with_escape(
+                            &agent.pane,
+                            &mut commands_sent,
+                            &mut capture,
+                            &mut press_key,
+                            &mut sleep_ms,
+                        )?;
+                        bail!(
+                            "model picker did not close in pane {} (agent); dismissed open picker",
+                            agent.pane
+                        );
+                    }
+                    if let Some(err_line) = detect_new_switch_error(&plain_before_cmd, &plain_after)
+                    {
+                        bail!(
+                            "picker selection rejected by {} in pane {}: {}",
+                            agent.agent,
+                            agent.pane,
+                            err_line
+                        );
+                    }
+                    plain_before_cmd = plain_after;
                 } else if *required {
                     bail!(
                         "model picker did not appear in pane {} ({}) after sending {:?}",
@@ -1340,7 +2246,11 @@ fn execute_switch_model_plan(
                     );
                 }
             }
-            SwitchModelStepKind::FilterPicker(filter) => {
+            SwitchModelStepKind::FilterPicker {
+                requested,
+                filter,
+                provider,
+            } => {
                 let mut opened = false;
                 for _ in 0..PICKER_WAIT_ATTEMPTS {
                     sleep_ms(step.delay_before_ms);
@@ -1350,7 +2260,7 @@ fn execute_switch_model_plan(
                             agent.pane, commands_sent
                         )
                     })?;
-                    if is_model_picker_open(&after) {
+                    if is_model_picker_open(&strip_ansi_escapes(&after)) {
                         opened = true;
                         break;
                     }
@@ -1363,13 +2273,118 @@ fn execute_switch_model_plan(
                         commands_sent
                     );
                 }
-                deliver_step(filter).with_context(|| {
+                type_text(filter).with_context(|| {
                     format!(
-                        "delivering filter {:?} to pane {} after already sending {:?}",
+                        "typing filter {:?} into pane {} after sending {:?}",
                         filter, agent.pane, commands_sent
                     )
                 })?;
                 commands_sent.push(filter.clone());
+                sleep_ms(COMMAND_SETTLE_DELAY_MS);
+                let filtered = capture().with_context(|| {
+                    format!(
+                        "inspecting filtered picker in pane {} after typing {:?}",
+                        agent.pane, filter
+                    )
+                })?;
+                let plain_filtered = strip_ansi_escapes(&filtered);
+                let matched = match agent.agent.as_str() {
+                    "opencode" => {
+                        opencode_picker_has_match(&plain_filtered, filter, provider.as_deref())
+                    }
+                    "droid" => droid_picker_has_match(&plain_filtered, filter),
+                    _ => !plain_filtered.to_ascii_lowercase().contains("(no matches)"),
+                };
+                if !matched {
+                    dismiss_picker_with_escape(
+                        &agent.pane,
+                        &mut commands_sent,
+                        &mut capture,
+                        &mut press_key,
+                        &mut sleep_ms,
+                    )?;
+                    bail!(
+                        "model {:?} (filter {:?}) had no matching entry in pane {} ({}); dismissed open picker",
+                        requested,
+                        filter,
+                        agent.pane,
+                        agent.agent
+                    );
+                }
+                if agent.agent == "droid" {
+                    press_key("Down").with_context(|| {
+                        format!(
+                            "focusing droid model list in pane {} after typing {:?}",
+                            agent.pane, filter
+                        )
+                    })?;
+                    commands_sent.push("Down".to_owned());
+                    sleep_ms(DROID_FOCUS_DELAY_MS);
+                }
+                press_key("C-m").with_context(|| {
+                    format!(
+                        "confirming filtered model {:?} in pane {}",
+                        filter, agent.pane
+                    )
+                })?;
+                commands_sent.push("C-m".to_owned());
+                sleep_ms(COMMAND_SETTLE_DELAY_MS);
+                let after = capture().with_context(|| {
+                    format!(
+                        "verifying picker closed in pane {} after selecting {:?}",
+                        agent.pane, filter
+                    )
+                })?;
+                let mut plain_after = strip_ansi_escapes(&after);
+                if agent.agent == "droid" && is_droid_effort_picker_open(&plain_after) {
+                    press_key("C-m").with_context(|| {
+                        format!(
+                            "confirming droid reasoning effort in pane {} after selecting {:?}",
+                            agent.pane, filter
+                        )
+                    })?;
+                    commands_sent.push("C-m".to_owned());
+                    sleep_ms(COMMAND_SETTLE_DELAY_MS);
+                    let post_effort = capture().with_context(|| {
+                        format!(
+                            "verifying droid effort picker closed in pane {}",
+                            agent.pane
+                        )
+                    })?;
+                    plain_after = strip_ansi_escapes(&post_effort);
+                }
+                let still_open = if agent.agent == "opencode" {
+                    is_model_picker_open(&plain_after)
+                        && !is_opencode_effort_picker_open(&plain_after)
+                } else {
+                    is_any_picker_open(&plain_after)
+                };
+                if still_open {
+                    dismiss_picker_with_escape(
+                        &agent.pane,
+                        &mut commands_sent,
+                        &mut capture,
+                        &mut press_key,
+                        &mut sleep_ms,
+                    )?;
+                    bail!(
+                        "model {:?} (filter {:?}) did not close picker in pane {} ({}); dismissed open picker",
+                        requested,
+                        filter,
+                        agent.pane,
+                        agent.agent
+                    );
+                }
+                if let Some(err_line) = detect_new_switch_error(&plain_before_cmd, &plain_after) {
+                    bail!(
+                        "model {:?} rejected by {} in pane {}: {}",
+                        requested,
+                        agent.agent,
+                        agent.pane,
+                        err_line
+                    );
+                }
+                plain_before_cmd = plain_after;
             }
             SwitchModelStepKind::OpenCodeEffortPicker(effort) => {
                 let mut opened = false;
@@ -1381,7 +2396,7 @@ fn execute_switch_model_plan(
                             agent.pane, commands_sent
                         )
                     })?;
-                    if is_opencode_effort_picker_open(&after) {
+                    if is_opencode_effort_picker_open(&strip_ansi_escapes(&after)) {
                         opened = true;
                         break;
                     }
@@ -1407,6 +2422,40 @@ fn execute_switch_model_plan(
                             commands_sent.push("C-m".to_owned());
                         }
                     }
+                    sleep_ms(COMMAND_SETTLE_DELAY_MS);
+                    let after = capture().with_context(|| {
+                        format!(
+                            "verifying effort picker closed in pane {} after sending {:?}",
+                            agent.pane, commands_sent
+                        )
+                    })?;
+                    let plain_after = strip_ansi_escapes(&after);
+                    if is_opencode_effort_picker_open(&plain_after) {
+                        press_key("Escape").with_context(|| {
+                            format!(
+                                "dismissing effort picker in pane {} after sending {:?}",
+                                agent.pane, commands_sent
+                            )
+                        })?;
+                        commands_sent.push("Escape".to_owned());
+                        bail!(
+                            "effort {:?} did not close effort picker in pane {} ({}); dismissed open picker",
+                            effort,
+                            agent.pane,
+                            agent.agent
+                        );
+                    }
+                    if let Some(err_line) = detect_new_switch_error(&plain_before_cmd, &plain_after)
+                    {
+                        bail!(
+                            "effort {:?} rejected by {} in pane {}: {}",
+                            effort,
+                            agent.agent,
+                            agent.pane,
+                            err_line
+                        );
+                    }
+                    plain_before_cmd = plain_after;
                 } else if effort.is_some() {
                     bail!(
                         "effort sub-picker did not appear in pane {} ({}) after sending {:?}",
@@ -1427,13 +2476,14 @@ fn execute_switch_model_plan(
                         agent.pane
                     )
                 })?;
-                let mut current = parse_omp_status_line_effort(&screen).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "could not identify omp status bar effort in pane {}; refusing to assume effort {:?}",
-                        agent.pane,
-                        level
-                    )
-                })?;
+                let mut current = parse_omp_status_line_effort(&strip_ansi_escapes(&screen))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "could not identify omp status bar effort in pane {}; refusing to assume effort {:?}",
+                            agent.pane,
+                            level
+                        )
+                    })?;
                 if current != target_glyph {
                     let mut matched = false;
                     for _ in 0..OMP_MAX_CYCLE_PRESSES {
@@ -1451,13 +2501,14 @@ fn execute_switch_model_plan(
                                 agent.pane
                             )
                         })?;
-                        current = parse_omp_status_line_effort(&screen).ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "lost omp status bar effort in pane {} after sending {:?}",
-                                agent.pane,
-                                commands_sent
-                            )
-                        })?;
+                        current = parse_omp_status_line_effort(&strip_ansi_escapes(&screen))
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "lost omp status bar effort in pane {} after sending {:?}",
+                                    agent.pane,
+                                    commands_sent
+                                )
+                            })?;
                         if current == target_glyph {
                             matched = true;
                             break;
@@ -1477,6 +2528,22 @@ fn execute_switch_model_plan(
             }
         }
     }
+    if let Some(req) = pi_expected_model.as_deref() {
+        if let Some(footer) = parse_pi_footer_model(&plain_before_cmd) {
+            if !pi_footer_matches_requested(&footer, req) {
+                let shown = match &footer.0 {
+                    Some(provider) => format!("{provider}/{}", footer.1),
+                    None => footer.1.clone(),
+                };
+                bail!(
+                    "model {:?} was not applied in pane {} (pi); footer remained {}",
+                    req,
+                    agent.pane,
+                    shown
+                );
+            }
+        }
+    }
     Ok(commands_sent)
 }
 
@@ -1488,10 +2555,11 @@ pub fn run_switch_model(options: &SwitchModelOptions) -> Result<SwitchModelResul
         .unwrap_or("local");
     let agents = scan_host(host, GitMode::Off)?;
     let agent = resolve_agent(&agents, options.target.as_deref(), options.session.as_deref())?;
-    let plan = plan_switch_model(
+    let plan = resolve_switch_plan_with_home(
         &agent.agent,
         options.model.as_deref(),
         options.effort.as_deref(),
+        current_home_dir().as_deref(),
     )?;
 
     let _switch_lock = acquire_pane_switch_lock(host, &agent.pane)?;
@@ -1505,6 +2573,10 @@ pub fn run_switch_model(options: &SwitchModelOptions) -> Result<SwitchModelResul
             deliver_command(host, &agent.pane, text, || {
                 verify_pane_agent(host, &agent.pane, &agent.agent)
             })
+        },
+        |text| {
+            verify_pane_agent(host, &agent.pane, &agent.agent)?;
+            send_literal(host, &agent.pane, text)
         },
         |key| {
             verify_pane_agent(host, &agent.pane, &agent.agent)?;
@@ -2537,22 +3609,27 @@ fn deliver(host: &str, pane: &str, message: &[u8], submit: bool) -> Result<()> {
     deliver_with_enter_keys(host, pane, message, keys)
 }
 
-fn deliver_command(
-    host: &str,
-    pane: &str,
-    command: &str,
-    verify_before_submit: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    if command.as_bytes().contains(&0) {
+fn send_literal(host: &str, pane: &str, text: &str) -> Result<()> {
+    if text.as_bytes().contains(&0) {
         bail!("command contains a NUL byte");
     }
-    let literal = tmux_on(host, &["send-keys", "-t", pane, "-l", "--", command])?;
+    let literal = tmux_on(host, &["send-keys", "-t", pane, "-l", "--", text])?;
     if !literal.status.success() {
         bail!(
             "tmux send-keys -l failed: {}",
             String::from_utf8_lossy(&literal.stderr).trim()
         );
     }
+    Ok(())
+}
+
+fn deliver_command(
+    host: &str,
+    pane: &str,
+    command: &str,
+    verify_before_submit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    send_literal(host, pane, command)?;
     std::thread::sleep(std::time::Duration::from_millis(COMMAND_SUBMIT_DELAY_MS));
     verify_before_submit()?;
     send_key(host, pane, "C-m")
@@ -5824,7 +6901,11 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
         );
         assert_eq!(
             opencode_filter.steps[1].kind,
-            SwitchModelStepKind::FilterPicker("opencode/claude-opus-5".to_owned())
+            SwitchModelStepKind::FilterPicker {
+                requested: "opencode/claude-opus-5".to_owned(),
+                filter: "opencode/claude-opus-5".to_owned(),
+                provider: Some("opencode".to_owned()),
+            }
         );
         assert_eq!(
             opencode_filter.steps[2].kind,
@@ -5839,7 +6920,11 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
         );
         assert_eq!(
             droid_filter.steps[1].kind,
-            SwitchModelStepKind::FilterPicker("opus".to_owned())
+            SwitchModelStepKind::FilterPicker {
+                requested: "opus".to_owned(),
+                filter: "opus".to_owned(),
+                provider: None,
+            }
         );
 
         assert!(plan_switch_model("dsh", Some("deepseek"), None).is_err());
@@ -5883,6 +6968,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
                 Ok(())
             },
             |_| Ok(()),
+            |_| Ok(()),
             |_| {},
         )
         .unwrap_err();
@@ -5898,6 +6984,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
                 delivered.push(cmd.to_owned());
                 Ok(())
             },
+            |_| Ok(()),
             |_| Ok(()),
             |_| {},
         )
@@ -5916,6 +7003,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
                 Ok(())
             },
             |_| Ok(()),
+            |_| Ok(()),
             |_| {},
         )
         .unwrap_err();
@@ -5923,8 +7011,9 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
         assert!(err.to_string().contains("/models"));
         assert_eq!(delivered, vec!["/models"]);
 
-        // Step 2 + Step 3 succeed once capture confirms model picker and effort sub-picker opened.
+        // Step 2 + Step 3 succeed once capture confirms model picker, candidate match, and effort sub-picker.
         let mut delivered = Vec::new();
+        let mut typed = Vec::new();
         let mut calls = 0usize;
         let sent = execute_switch_model_plan(
             &agent,
@@ -5934,19 +7023,26 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
                 match calls {
                     1 => Ok("opencode prompt >".to_owned()),
                     2 => Ok("Models\nConnect provider ctrl+a  Favorite ctrl+f".to_owned()),
-                    _ => Ok("Search\nDefault\nlow\nmedium\nhigh\nxhigh".to_owned()),
+                    3 => Ok("Select model   esc\nopencode/claude-opus-5\n● opencode/claude-opus-5\nConnect provider ctrl+a  Favorite ctrl+f".to_owned()),
+                    4 | 5 => Ok("Search\nDefault\nlow\nmedium\nhigh\nxhigh".to_owned()),
+                    _ => Ok("opencode prompt >".to_owned()),
                 }
             },
             |cmd| {
                 delivered.push(cmd.to_owned());
                 Ok(())
             },
+            |text| {
+                typed.push(text.to_owned());
+                Ok(())
+            },
             |_| Ok(()),
             |_| {},
         )
         .unwrap();
-        assert_eq!(sent, vec!["/models", "opencode/claude-opus-5", "high"]);
-        assert_eq!(delivered, sent);
+        assert_eq!(sent, vec!["/models", "opencode/claude-opus-5", "C-m", "high"]);
+        assert_eq!(delivered, vec!["/models", "high"]);
+        assert_eq!(typed, vec!["opencode/claude-opus-5"]);
 
         // OMP thinking cycle presses BTab until target glyph appears.
         let omp_agent = LiveAgent {
@@ -5969,6 +7065,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
                     Ok("π > ◒ grok-4 > 📁 demo".to_owned())
                 }
             },
+            |_| Ok(()),
             |_| Ok(()),
             |k| {
                 keys.push(k.to_owned());
@@ -6003,6 +7100,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
             &agent,
             &plan,
             || Ok("listening on http://0.0.0.0:4096".to_owned()),
+            |_| Ok(()),
             |_| Ok(()),
             |_| Ok(()),
             |_| {},
@@ -6078,6 +7176,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
             &max_plan,
             || Ok("> ● done\n╰─ \nπ > ◔ grok-4 > 📁 pi-rs > 38%".to_owned()),
             |_| Ok(()),
+            |_| Ok(()),
             |k| {
                 keys.push(k.to_owned());
                 Ok(())
@@ -6093,6 +7192,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
             &omp_agent,
             &max_plan,
             || Ok("> ● done".to_owned()),
+            |_| Ok(()),
             |_| Ok(()),
             |k| {
                 keys.push(k.to_owned());
@@ -6116,6 +7216,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
                     Ok("status vanished".to_owned())
                 }
             },
+            |_| Ok(()),
             |_| Ok(()),
             |_| Ok(()),
             |_| {},
@@ -6262,6 +7363,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
                 delivered.push(cmd.to_owned());
                 Ok(())
             },
+            |_| Ok(()),
             |k| {
                 keys.push(k.to_owned());
                 Ok(())
@@ -6292,6 +7394,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
                 Ok(())
             },
             |_| Ok(()),
+            |_| Ok(()),
             |_| {},
         )
         .unwrap_err();
@@ -6304,6 +7407,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
             || Ok("done\n──────\n❯ \n──────\n  ? for shortcuts".to_owned()),
             |_| Ok(()),
             |_| Ok(()),
+            |_| Ok(()),
             |_| {},
         )
         .unwrap();
@@ -6313,6 +7417,7 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
             &claude_agent,
             &claude_plan,
             || Ok("❯ accept\n❯ reject".to_owned()),
+            |_| Ok(()),
             |_| Ok(()),
             |_| Ok(()),
             |_| {},
@@ -6399,6 +7504,562 @@ Markdown table cells no longer split short ASCII tokens like P0.\n\
             };
             assert!(err.to_string().contains("insecure permissions"));
         }
+    }
+
+    #[test]
+    fn live_sidecar_regressions_claude_pi_opencode_errors_and_ansi_ghost() {
+        let base_agent = LiveAgent {
+            host: "local".to_owned(),
+            session: "cclo-demo".to_owned(),
+            window: "claude".to_owned(),
+            pane: "%5".to_owned(),
+            target: "cclo-demo:0.0".to_owned(),
+            cwd: "/workspace/demo".to_owned(),
+            agent: "claude".to_owned(),
+            branch: String::new(),
+            diff_summary: String::new(),
+            diff: None,
+            state: AgentState::Idle,
+            idle_secs: 0,
+            snippet: String::new(),
+        };
+
+        let claude_idle = concat!(
+            "❯ /model sonnet\n",
+            "  ⎿ \u{00a0}Set model to Sonnet 5.6 and saved as your default\n",
+            "❯ /compact\n",
+            "  ⎿ \u{00a0}Not enough messages to compact.\n",
+            "────────────────────────────────────────\n",
+            "❯\u{00a0}\n",
+            "────────────────────────────────────────\n",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)\n",
+        );
+        let claude_effort = plan_switch_model("claude", None, Some("low")).unwrap();
+        let mut delivered = Vec::new();
+        let sent = execute_switch_model_plan(
+            &base_agent,
+            &claude_effort,
+            || Ok(claude_idle.to_owned()),
+            |cmd| {
+                delivered.push(cmd.to_owned());
+                Ok(())
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(sent, vec!["/effort low"]);
+        assert_eq!(delivered, vec!["/effort low"]);
+
+        let codex_idle = "› Ask Codex to do anything\n  astra medium · /workspace/demo\n  ? for shortcuts";
+        assert_eq!(detect_populated_prompt_draft("codex", codex_idle), None);
+
+        let ghost_line = "\x1b[38;5;216m╰─ \x1b[38;5;102m请把这 5 个 P1 按优先级排成修复清单，并给出每个的最小\x1b[39m";
+        assert_eq!(detect_populated_prompt_draft("omp", ghost_line), None);
+        assert_eq!(
+            detect_populated_prompt_draft("omp", "\x1b[38;5;216m╰─ \x1b[39mfix this bug"),
+            Some("fix this bug".to_owned())
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("claude", "\x1b[90m❯ ghost suggestion\x1b[0m"),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("claude", "\x1b[90m❯ \x1b[0mreal draft"),
+            Some("real draft".to_owned())
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("omp", "\x1b[2m╰─ faint suggestion\x1b[22m"),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("omp", "\x1b[38;2;120;122;124m╰─ rgb gray\x1b[39m"),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("omp", "\x1b[38;2;200;200;200m╰─ bright typed\x1b[39m"),
+            Some("bright typed".to_owned())
+        );
+
+        let omp_agent = LiveAgent {
+            agent: "omp".to_owned(),
+            session: "omlo-demo".to_owned(),
+            window: "omp".to_owned(),
+            pane: "%45".to_owned(),
+            ..base_agent.clone()
+        };
+        let omp_real_footer = " π > ◔ opus-5 > 🗑 sidecar-audit/ws > ⑂ master ▶───12%───\n╰─";
+        assert_eq!(parse_omp_status_line_effort(omp_real_footer), Some('◔'));
+        let omp_cycle = plan_switch_model("omp", None, Some("low")).unwrap();
+        let cycle_sent = execute_switch_model_plan(
+            &omp_agent,
+            &omp_cycle,
+            || Ok(format!(" π > ◔ opus-5 > 🗑 ws > ⑂ master ▶───12%───\n\x1b[38;5;216m╰─ \x1b[39mkeep draft")),
+            |_| panic!("cycle-only must not deliver commands"),
+            |_| panic!("cycle-only must not type text"),
+            |_| panic!("already at low"),
+            |_| {},
+        )
+        .unwrap();
+        assert!(cycle_sent.is_empty());
+
+        let pi_agent = LiveAgent {
+            agent: "pi".to_owned(),
+            session: "pilo-demo".to_owned(),
+            window: "pi".to_owned(),
+            pane: "%1".to_owned(),
+            ..base_agent.clone()
+        };
+        let pi_plan = plan_switch_model("pi", Some("cliproxy/glm-5-flash"), None).unwrap();
+        let mut pi_calls = 0usize;
+        let mut pi_keys = Vec::new();
+        let pi_sent = execute_switch_model_plan(
+            &pi_agent,
+            &pi_plan,
+            || {
+                pi_calls += 1;
+                match pi_calls {
+                    1 => Ok("────────\n────────\n/workspace/demo\n0.0%/1.0M (cliproxy) astra • high".to_owned()),
+                    2 => Ok("────────\n/model cliproxy/glm-5-flash\n────────\n/workspace/demo\n0.0%/1.0M (cliproxy) astra • high".to_owned()),
+                    _ => Ok("────────\n────────\n/workspace/demo\n0.0%/1.0M (cliproxy) glm-5-flash • high".to_owned()),
+                }
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            |k| {
+                pi_keys.push(k.to_owned());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(pi_keys, vec!["C-m"]);
+        assert_eq!(pi_sent, vec!["/model cliproxy/glm-5-flash", "C-m"]);
+
+        let oclo_agent = LiveAgent {
+            agent: "opencode".to_owned(),
+            session: "oclo-demo".to_owned(),
+            window: "opencode".to_owned(),
+            pane: "%9".to_owned(),
+            ..base_agent.clone()
+        };
+        let oclo_bogus = plan_switch_model("opencode", Some("bad-model-xyz"), None).unwrap();
+        let mut oclo_calls = 0usize;
+        let mut oclo_keys = Vec::new();
+        let err = execute_switch_model_plan(
+            &oclo_agent,
+            &oclo_bogus,
+            || {
+                oclo_calls += 1;
+                match oclo_calls {
+                    1 => Ok("opencode prompt >".to_owned()),
+                    2 => Ok("Select model   esc\nConnect provider ctrl+a  Favorite ctrl+f".to_owned()),
+                    3 => Ok("Select model   esc\nbad-model-xyz\nConnect provider ctrl+a  Favorite ctrl+f".to_owned()),
+                    _ => Ok("opencode prompt >".to_owned()),
+                }
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            |k| {
+                oclo_keys.push(k.to_owned());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("dismissed open picker"));
+        assert_eq!(oclo_keys, vec!["Escape"]);
+
+        let oclo_entry = crate::capabilities::ModelEntry {
+            id: "cliproxy/grok-4".to_owned(),
+            label: Some("Grok 4 (cliproxy)".to_owned()),
+            provider: Some("cliproxy".to_owned()),
+            is_default: false,
+        };
+        let oclo_resolved = resolve_switch_plan_with_entry(
+            "opencode",
+            Some("cliproxy/grok-4"),
+            None,
+            Some(&oclo_entry),
+        )
+        .unwrap();
+        let mut oclo_calls = 0usize;
+        let mut oclo_typed = Vec::new();
+        let mut oclo_keys = Vec::new();
+        let oclo_sent = execute_switch_model_plan(
+            &oclo_agent,
+            &oclo_resolved,
+            || {
+                oclo_calls += 1;
+                match oclo_calls {
+                    1 => Ok("opencode prompt >".to_owned()),
+                    2 => Ok("Select model   esc\nConnect provider ctrl+a  Favorite ctrl+f".to_owned()),
+                    3 => Ok("Select model   esc\nGrok 4 (cliproxy)\n● Grok 4 (cliproxy) CLIProxyAPI\nConnect provider ctrl+a  Favorite ctrl+f".to_owned()),
+                    _ => Ok("opencode prompt >".to_owned()),
+                }
+            },
+            |_| Ok(()),
+            |text| {
+                oclo_typed.push(text.to_owned());
+                Ok(())
+            },
+            |k| {
+                oclo_keys.push(k.to_owned());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(oclo_typed, vec!["Grok 4 (cliproxy)"]);
+        assert_eq!(oclo_keys, vec!["C-m"]);
+        assert_eq!(oclo_sent, vec!["/models", "Grok 4 (cliproxy)", "C-m"]);
+
+        let mut wrong_prov_calls = 0usize;
+        let mut wrong_prov_keys = Vec::new();
+        let err = execute_switch_model_plan(
+            &oclo_agent,
+            &oclo_resolved,
+            || {
+                wrong_prov_calls += 1;
+                match wrong_prov_calls {
+                    1 => Ok("opencode prompt >".to_owned()),
+                    2 => Ok("Select model   esc\nConnect provider ctrl+a  Favorite ctrl+f".to_owned()),
+                    3 => Ok("Select model   esc\nGrok 4 (cliproxy)\n● Grok 4 (cliproxy) OpenRouter\nConnect provider ctrl+a  Favorite ctrl+f".to_owned()),
+                    _ => Ok("opencode prompt >".to_owned()),
+                }
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            |k| {
+                wrong_prov_keys.push(k.to_owned());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no matching entry"));
+        assert_eq!(wrong_prov_keys, vec!["Escape"]);
+
+        let err_cases = [
+            "Error: Unknown model: definitely-not-a-real-model-xyz",
+            "Error: Cannot switch model: Model \"definitely-not-a-real-model-xyz\" not found.",
+            "Invalid model \"definitely-not-a-real-model-xyz\" (available:",
+            "Unknown model: definitely-not-a-real-model-xyz",
+            "■ Model 'glm-5-flash' is unavailable. Use /model to see available models.",
+        ];
+        for err_line in err_cases {
+            assert_eq!(
+                detect_new_switch_error("ready", err_line).as_deref(),
+                Some(err_line)
+            );
+            assert_eq!(detect_new_switch_error(err_line, err_line), None);
+        }
+        assert_eq!(
+            detect_new_switch_error(
+                "ready",
+                "> /model foo-not-found"
+            ),
+            None
+        );
+
+        let err = execute_switch_model_plan(
+            &omp_agent,
+            &plan_switch_model("omp", Some("bogus"), None).unwrap(),
+            {
+                let mut n = 0usize;
+                move || {
+                    n += 1;
+                    if n == 1 {
+                        Ok(" π > ◔ opus-5 > 🗑 ws > ⑂ master\n╰─".to_owned())
+                    } else {
+                        Ok(" Error: Unknown model: bogus\n π > ◔ opus-5 > 🗑 ws > ⑂ master\n╰─".to_owned())
+                    }
+                }
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Unknown model: bogus"));
+    }
+
+    #[test]
+    fn round2_sgr_colon_placeholders_rpi_banner_droid_agent_and_pi_footer() {
+        assert_eq!(
+            detect_populated_prompt_draft("omp", "\x1b[38:2::120:122:124m╰─ colon rgb ghost\x1b[39m"),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("omp", "\x1b[38:2:0:120:122:124m╰─ cs rgb ghost\x1b[39m"),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("omp", "\x1b[38:5:8m╰─ bright black 256\x1b[39m"),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("omp", "\x1b[;2m╰─ empty reset then dim\x1b[22m"),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("omp", "\x1b[38:2::120:122:124;1m╰─ ghost bold\x1b[0m"),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("omp", "\x1b[38:2::200:200:200m╰─ typed colon rgb\x1b[39m"),
+            Some("typed colon rgb".to_owned())
+        );
+
+        assert_eq!(
+            detect_populated_prompt_draft("claude", "❯\u{00a0}Try \"write a test for <filepath>\""),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("droid", "│ > Try \"Write unit tests for this file\""),
+            None
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("droid", "│ > fix this real draft"),
+            Some("fix this real draft".to_owned())
+        );
+        assert_eq!(
+            detect_populated_prompt_draft(
+                "agent",
+                "\x1b[2m→ \x1b[0;7m\x1b[48;2;21;21;21mP\x1b[0;2m\x1b[48;2;21;21;21mlan, search, build anything\x1b[0m"
+            ),
+            None
+        );
+        let agentlo_idle = concat!(
+            "→ Plan, search, build anything\n",
+            "  Grok 4.7 256K High Fast                     Run Everything\n",
+            "  /tmp/al-v0145-fresh-e2e · master\n",
+        );
+        assert_eq!(detect_populated_prompt_draft("agent", agentlo_idle), None);
+        let agentlo_draft = concat!(
+            "→ fix this bug\n",
+            "  Grok 4.7 256K High Fast                     Run Everything\n",
+            "  /tmp/al-v0145-fresh-e2e · master\n",
+        );
+        assert_eq!(
+            detect_populated_prompt_draft("agent", agentlo_draft),
+            Some("fix this bug".to_owned())
+        );
+
+        let claude_bogus = "⎿  API error: 400 unknown provider for model nonexistent-model-xyz-999 · model not changed";
+        assert_eq!(
+            detect_new_switch_error("ready", claude_bogus).as_deref(),
+            Some(claude_bogus)
+        );
+        let claude_agent = LiveAgent {
+            host: "local".to_owned(),
+            session: "cclo-demo".to_owned(),
+            window: "claude".to_owned(),
+            pane: "%5".to_owned(),
+            target: "cclo-demo:0.0".to_owned(),
+            cwd: "/workspace/demo".to_owned(),
+            agent: "claude".to_owned(),
+            branch: String::new(),
+            diff_summary: String::new(),
+            diff: None,
+            state: AgentState::Idle,
+            idle_secs: 0,
+            snippet: String::new(),
+        };
+        let mut cclo_calls = 0usize;
+        let err = execute_switch_model_plan(
+            &claude_agent,
+            &plan_switch_model("claude", Some("nonexistent-model-xyz-999"), None).unwrap(),
+            || {
+                cclo_calls += 1;
+                if cclo_calls < 4 {
+                    Ok("❯\u{00a0}".to_owned())
+                } else {
+                    Ok(format!("{claude_bogus}\n❯\u{00a0}"))
+                }
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("model not changed"));
+        assert_eq!(cclo_calls, 4);
+
+        let rpi_banner = concat!(
+            "Warning: agent `technical-writer` declares unknown tools: yield; ⎋ Esc to dismiss\n",
+            "╭── π  > ⬢ cliproxy/glm-5-flash · ◑ low > 📁 /workspace/demo───╮\n",
+            "╰─  ───────────────────────────────────────────────────────────╯\n",
+        );
+        assert!(!is_explicit_picker_screen(rpi_banner));
+        assert!(!is_model_picker_open(rpi_banner));
+        assert!(!has_non_prompt_picker_indicator("rpi", rpi_banner));
+
+        let droid_agent = LiveAgent {
+            host: "local".to_owned(),
+            session: "dolo-demo".to_owned(),
+            window: "droid".to_owned(),
+            pane: "%30".to_owned(),
+            target: "dolo-demo:0.0".to_owned(),
+            cwd: "/workspace/demo".to_owned(),
+            agent: "droid".to_owned(),
+            branch: String::new(),
+            diff_summary: String::new(),
+            diff: None,
+            state: AgentState::Idle,
+            idle_secs: 0,
+            snippet: String::new(),
+        };
+        let droid_entry = crate::capabilities::ModelEntry {
+            id: "grok-4".to_owned(),
+            label: Some("Grok-4 (cliproxy)".to_owned()),
+            provider: Some("openai".to_owned()),
+            is_default: false,
+        };
+        let droid_plan =
+            resolve_switch_plan_with_entry("droid", Some("grok-4"), None, Some(&droid_entry))
+                .unwrap();
+        let mut droid_calls = 0usize;
+        let mut droid_typed = Vec::new();
+        let mut droid_keys = Vec::new();
+        let droid_sent = execute_switch_model_plan(
+            &droid_agent,
+            &droid_plan,
+            || {
+                droid_calls += 1;
+                match droid_calls {
+                    1 => Ok("│ > Try \"Write unit tests for this file\"".to_owned()),
+                    2 => Ok("Type search   ↑↓ focus list   Enter select   Tab switch   Esc cancel".to_owned()),
+                    3 => Ok("Type search   ↑↓ focus list   Enter select   Tab switch   Esc cancel\nGrok-4 (cliproxy)\n> Grok-4 (cliproxy) openai".to_owned()),
+                    4 => Ok("Use ↑↓ to navigate, Enter to select, Esc or Q to go back\n> medium (default)\n  high".to_owned()),
+                    _ => Ok("│ > ".to_owned()),
+                }
+            },
+            |_| Ok(()),
+            |text| {
+                droid_typed.push(text.to_owned());
+                Ok(())
+            },
+            |k| {
+                droid_keys.push(k.to_owned());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(droid_typed, vec!["Grok-4 (cliproxy)"]);
+        assert_eq!(droid_keys, vec!["Down", "C-m", "C-m"]);
+        assert_eq!(
+            droid_sent,
+            vec!["/model", "Grok-4 (cliproxy)", "Down", "C-m", "C-m"]
+        );
+
+        let mut droid_miss_calls = 0usize;
+        let mut droid_miss_keys = Vec::new();
+        let err = execute_switch_model_plan(
+            &droid_agent,
+            &droid_plan,
+            || {
+                droid_miss_calls += 1;
+                match droid_miss_calls {
+                    1 => Ok("│ > ".to_owned()),
+                    2 => Ok("Type search   ↑↓ focus list   Enter select   Tab switch   Esc cancel".to_owned()),
+                    3 => Ok("Type search   ↑↓ focus list   Enter select   Tab switch   Esc cancel\nGrok-4 (cliproxy)\nNo matching models".to_owned()),
+                    4 => Ok("Type search   ↑↓ focus list   Enter select   Tab switch   Esc cancel".to_owned()),
+                    _ => Ok("│ > ".to_owned()),
+                }
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            |k| {
+                droid_miss_keys.push(k.to_owned());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no matching entry"));
+        assert_eq!(droid_miss_keys, vec!["Escape", "Escape"]);
+
+        assert_eq!(cursor_picker_query("Grok 4.7 High Fast\u{200b}\u{200b}"), "Grok 4.7");
+        assert_eq!(cursor_picker_query("Claude Opus 5 1M Thinking"), "Claude Opus 5");
+        let cursor_agent = LiveAgent {
+            agent: "agent".to_owned(),
+            session: "agentlo-demo".to_owned(),
+            window: "agent".to_owned(),
+            pane: "%31".to_owned(),
+            ..droid_agent.clone()
+        };
+        let cursor_entry = crate::capabilities::ModelEntry {
+            id: "grok-4.7-high".to_owned(),
+            label: Some("Grok 4.7 High".to_owned()),
+            provider: None,
+            is_default: false,
+        };
+        let cursor_plan = resolve_switch_plan_with_entry(
+            "agent",
+            Some("grok-4.7-high"),
+            None,
+            Some(&cursor_entry),
+        )
+        .unwrap();
+        assert_eq!(
+            cursor_plan.steps[0].kind,
+            SwitchModelStepKind::Command("/model Grok 4.7".to_owned())
+        );
+
+        let mut cursor_calls = 0usize;
+        let mut cursor_keys = Vec::new();
+        let err = execute_switch_model_plan(
+            &cursor_agent,
+            &cursor_plan,
+            || {
+                cursor_calls += 1;
+                match cursor_calls {
+                    1 => Ok("→ Plan, search, build anything".to_owned()),
+                    2 => Ok("Models matching \"Grok 4.7\" (no matches)\nType to filter • Enter to select".to_owned()),
+                    _ => Ok("→ Plan, search, build anything".to_owned()),
+                }
+            },
+            |_| Ok(()),
+            |_| Ok(()),
+            |k| {
+                cursor_keys.push(k.to_owned());
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no matches"));
+        assert_eq!(cursor_keys, vec!["Escape"]);
+
+        let pi_agent = LiveAgent {
+            agent: "pi".to_owned(),
+            session: "pilo-demo".to_owned(),
+            window: "pi".to_owned(),
+            pane: "%1".to_owned(),
+            ..droid_agent.clone()
+        };
+        assert_eq!(
+            parse_pi_footer_model("0.0%/1.0M (auto)  (cliproxy) deepseek-v4-flash • high"),
+            Some((Some("cliproxy".to_owned()), "deepseek-v4-flash".to_owned()))
+        );
+        let pi_bad = plan_switch_model("pi", Some("nonexistent-model-xyz-999"), None).unwrap();
+        let err = execute_switch_model_plan(
+            &pi_agent,
+            &pi_bad,
+            || Ok("────────\n────────\n/workspace/demo\n0.0%/1.0M (auto)  (cliproxy) deepseek-v4-flash • high".to_owned()),
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("was not applied"));
+        assert!(err.to_string().contains("cliproxy/deepseek-v4-flash"));
     }
 
     #[test]

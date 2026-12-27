@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::launcher::{LauncherKind, preferred_rpi_executable, resolve_executable};
 
 const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_MODEL_LIST_BYTES: u64 = 512 * 1024;
+const MAX_MODEL_LIST_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LOCAL_CATALOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LOCAL_MODELS: usize = 350;
 const OMP_PRIORITY_PROVIDERS: &[&str] = &[
@@ -279,7 +279,7 @@ pub(crate) const fn descriptor(kind: LauncherKind) -> StaticToolDescriptor {
             effort_flag: None,
             model_switch: StaticModelSwitch::SlashArg("/model"),
             effort_command: None,
-            compact_command: None,
+            compact_command: Some("/compact"),
             list_models: ModelListSource::Cli,
         },
         LauncherKind::OpenCode => StaticToolDescriptor {
@@ -462,7 +462,7 @@ pub fn list_models(kind: LauncherKind, home: &Path) -> Result<ModelCatalog> {
                     LauncherKind::Grok => (std::ffi::OsString::from("grok"), &["models"]),
                     LauncherKind::Agent => (std::ffi::OsString::from("agent"), &["models"]),
                     LauncherKind::OpenCode | LauncherKind::OpenCodeWeb => {
-                        (std::ffi::OsString::from("opencode"), &["models"])
+                        (std::ffi::OsString::from("opencode"), &["models", "--verbose"])
                     }
                     _ => {
                         return Ok(ModelCatalog {
@@ -768,11 +768,15 @@ fn parse_omp_models_yml(text: &str) -> Vec<ModelEntry> {
             item_field_indent = None;
             if let Some(rest) = trimmed.strip_prefix("- ") {
                 let rest_trimmed = rest.trim();
-                let leading_after_dash = raw_line[indent + 1..]
+                let dash_byte_offset = raw_line.len() - raw_line.trim_start().len();
+                let Some(after_dash_raw) = raw_line[dash_byte_offset..].strip_prefix('-') else {
+                    continue;
+                };
+                let leading_after_dash = after_dash_raw
                     .bytes()
                     .take_while(|b| *b == b' ')
                     .count();
-                item_field_indent = Some(indent + 1 + leading_after_dash);
+                item_field_indent = Some(dash_byte_offset + 1 + leading_after_dash);
                 rest_trimmed
             } else {
                 continue;
@@ -1045,34 +1049,47 @@ struct CodexModelCatalogItem {
     display_name: Option<String>,
     name: Option<String>,
     visibility: Option<String>,
+    supported_in_api: Option<bool>,
 }
 
 fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn append_codex_catalog_file(
-    path: &Path,
+fn is_non_text_codex_model(slug: &str) -> bool {
+    let lower = slug.to_ascii_lowercase();
+    lower.contains("dall-e")
+        || lower.contains("sora")
+        || lower.contains("gpt-image")
+        || lower.contains("-image")
+        || lower.starts_with("image-")
+        || lower.contains("-video")
+        || lower.starts_with("video-")
+}
+
+fn append_codex_catalog_json(
+    raw: &str,
     default_model: Option<&str>,
     default_provider: Option<&str>,
+    allow_hidden_default: bool,
     seen: &mut HashSet<String>,
     entries: &mut Vec<ModelEntry>,
 ) {
-    let Some(raw) = read_bounded_utf8(path, MAX_LOCAL_CATALOG_FILE_BYTES) else {
-        return;
-    };
-    let Ok(parsed) = serde_json::from_str::<CodexModelCatalogFile>(&raw) else {
+    let Ok(parsed) = serde_json::from_str::<CodexModelCatalogFile>(raw) else {
         return;
     };
     for item in parsed.models {
+        if item.supported_in_api == Some(false) {
+            continue;
+        }
         let Some(id) = non_empty_trimmed(item.slug.as_deref())
             .or_else(|| non_empty_trimmed(item.id.as_deref()))
-            .filter(|s| !s.chars().any(char::is_whitespace))
+            .filter(|s| !s.chars().any(char::is_whitespace) && !is_non_text_codex_model(s))
         else {
             continue;
         };
         let is_default = default_model == Some(id);
-        if !is_default && item.visibility.as_deref() == Some("hide") {
+        if item.visibility.as_deref() == Some("hide") && !(allow_hidden_default && is_default) {
             continue;
         }
         if !seen.insert(id.to_owned()) {
@@ -1093,7 +1110,20 @@ fn append_codex_catalog_file(
     }
 }
 
-fn list_codex_models(home: &Path) -> Vec<ModelEntry> {
+fn append_codex_catalog_file(
+    path: &Path,
+    default_model: Option<&str>,
+    default_provider: Option<&str>,
+    seen: &mut HashSet<String>,
+    entries: &mut Vec<ModelEntry>,
+) {
+    let Some(raw) = read_bounded_utf8(path, MAX_LOCAL_CATALOG_FILE_BYTES) else {
+        return;
+    };
+    append_codex_catalog_json(&raw, default_model, default_provider, true, seen, entries);
+}
+
+fn list_codex_models_with(home: &Path, cli_json: Option<&str>) -> Vec<ModelEntry> {
     let codex_dir = home.join(".codex");
     let config = read_bounded_utf8(&codex_dir.join("config.toml"), MAX_LOCAL_CATALOG_FILE_BYTES)
         .map(|text| parse_codex_config_toml(&text, home, &codex_dir))
@@ -1105,6 +1135,21 @@ fn list_codex_models(home: &Path) -> Vec<ModelEntry> {
 
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
+
+    if let Some(raw) = cli_json {
+        append_codex_catalog_json(
+            raw,
+            config.model.as_deref(),
+            config.provider.as_deref(),
+            false,
+            &mut seen,
+            &mut entries,
+        );
+        if !entries.is_empty() {
+            finalize_local_models(&mut entries);
+            return entries;
+        }
+    }
 
     if let Some(catalog_path) = config.catalog_json.as_deref() {
         append_codex_catalog_file(
@@ -1144,6 +1189,12 @@ fn list_codex_models(home: &Path) -> Vec<ModelEntry> {
 
     finalize_local_models(&mut entries);
     entries
+}
+
+fn list_codex_models(home: &Path) -> Vec<ModelEntry> {
+    let cli_json = resolve_executable(OsStr::new("codex"))
+        .and_then(|bin| run_with_timeout(&bin, &["debug", "models"], MODEL_LIST_TIMEOUT).ok());
+    list_codex_models_with(home, cli_json.as_deref())
 }
 
 #[derive(Deserialize)]
@@ -1491,11 +1542,102 @@ fn parse_agent_models(text: &str) -> Vec<ModelEntry> {
     entries
 }
 
+#[derive(Deserialize)]
+struct OpenCodeVerboseModel {
+    name: Option<String>,
+    #[serde(rename = "providerID")]
+    provider_id: Option<String>,
+}
+
+fn update_json_brace_depth(line: &str, depth: &mut i32, in_string: &mut bool, escaped: &mut bool) {
+    for ch in line.chars() {
+        if *in_string {
+            if *escaped {
+                *escaped = false;
+            } else if ch == '\\' {
+                *escaped = true;
+            } else if ch == '"' {
+                *in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => *in_string = true,
+            '{' => *depth += 1,
+            '}' => *depth -= 1,
+            _ => {}
+        }
+    }
+}
+
 fn parse_opencode_models(text: &str) -> Vec<ModelEntry> {
-    let mut entries = Vec::new();
+    let mut entries: Vec<ModelEntry> = Vec::new();
+    let mut json_buf = String::new();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut collecting_for: Option<usize> = None;
+
     for line in text.lines() {
+        if depth > 0 {
+            json_buf.push_str(line);
+            json_buf.push('\n');
+            update_json_brace_depth(line, &mut depth, &mut in_string, &mut escaped);
+            if depth <= 0 {
+                if let Some(idx) = collecting_for.take() {
+                    if let Ok(meta) = serde_json::from_str::<OpenCodeVerboseModel>(&json_buf) {
+                        let entry = &mut entries[idx];
+                        if let Some(name) = non_empty_trimmed(meta.name.as_deref()) {
+                            if name != entry.id {
+                                entry.label = Some(name.to_owned());
+                            }
+                        }
+                        if let Some(provider) = non_empty_trimmed(meta.provider_id.as_deref()) {
+                            entry.provider = Some(provider.to_owned());
+                        }
+                    }
+                }
+                json_buf.clear();
+                depth = 0;
+                in_string = false;
+                escaped = false;
+            }
+            continue;
+        }
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || !trimmed.contains('/') {
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('{') {
+            json_buf.clear();
+            json_buf.push_str(line);
+            json_buf.push('\n');
+            depth = 0;
+            in_string = false;
+            escaped = false;
+            update_json_brace_depth(line, &mut depth, &mut in_string, &mut escaped);
+            if depth <= 0 {
+                if let Some(idx) = entries.len().checked_sub(1) {
+                    if let Ok(meta) = serde_json::from_str::<OpenCodeVerboseModel>(&json_buf) {
+                        let entry = &mut entries[idx];
+                        if let Some(name) = non_empty_trimmed(meta.name.as_deref()) {
+                            if name != entry.id {
+                                entry.label = Some(name.to_owned());
+                            }
+                        }
+                        if let Some(provider) = non_empty_trimmed(meta.provider_id.as_deref()) {
+                            entry.provider = Some(provider.to_owned());
+                        }
+                    }
+                }
+                json_buf.clear();
+                depth = 0;
+            } else {
+                collecting_for = entries.len().checked_sub(1);
+            }
+            continue;
+        }
+        if trimmed.chars().any(char::is_whitespace) || !trimmed.contains('/') {
             continue;
         }
         let provider = trimmed
@@ -1744,15 +1886,14 @@ mod tests {
         )
         .expect("write codex cache");
 
-        let codex_catalog = list_models(LauncherKind::Codex, home).expect("codex models");
-        assert_eq!(codex_catalog.source, ModelListSource::Cli);
-        assert_eq!(codex_catalog.models.len(), 2);
-        assert_eq!(codex_catalog.models[0].id, "astra");
-        assert!(codex_catalog.models[0].is_default);
-        assert_eq!(codex_catalog.models[0].label.as_deref(), Some("Astra Custom"));
-        assert_eq!(codex_catalog.models[0].provider.as_deref(), Some("cliproxy"));
-        assert_eq!(codex_catalog.models[1].id, "gpt-5.6-luna");
-        assert_eq!(codex_catalog.models[1].label.as_deref(), Some("GPT 5.6 Luna"));
+        let codex_catalog = list_codex_models_with(home, None);
+        assert_eq!(codex_catalog.len(), 2);
+        assert_eq!(codex_catalog[0].id, "astra");
+        assert!(codex_catalog[0].is_default);
+        assert_eq!(codex_catalog[0].label.as_deref(), Some("Astra Custom"));
+        assert_eq!(codex_catalog[0].provider.as_deref(), Some("cliproxy"));
+        assert_eq!(codex_catalog[1].id, "gpt-5.6-luna");
+        assert_eq!(codex_catalog[1].label.as_deref(), Some("GPT 5.6 Luna"));
 
         let factory_dir = home.join(".factory");
         std::fs::create_dir_all(&factory_dir).expect("create factory dir");
@@ -1777,6 +1918,80 @@ mod tests {
         );
         assert_eq!(droid_catalog.models[1].id, "opus-5");
         assert!(!droid_catalog.models[1].is_default);
+    }
+
+    #[test]
+    fn agent_advertises_compact_and_omp_yaml_handles_unicode_and_tab_indent() {
+        assert_eq!(descriptor(LauncherKind::Agent).compact_command, Some("/compact"));
+
+        let nbsp_yaml = "providers:\n  demo:\n    models:\n    \u{00A0}- id: nbsp-model\n        name: NBSP Model\n";
+        let nbsp_entries = parse_omp_models_yml(nbsp_yaml);
+        assert_eq!(nbsp_entries.len(), 1);
+        assert_eq!(nbsp_entries[0].id, "demo/nbsp-model");
+        assert_eq!(nbsp_entries[0].label.as_deref(), Some("NBSP Model"));
+
+        let tab_yaml = "providers:\n  demo:\n    models:\n    \t- id: tab-model\n       name: Tab Model\n";
+        let tab_entries = parse_omp_models_yml(tab_yaml);
+        assert_eq!(tab_entries.len(), 1);
+        assert_eq!(tab_entries[0].id, "demo/tab-model");
+        assert_eq!(tab_entries[0].label.as_deref(), Some("Tab Model"));
+    }
+
+    #[test]
+    fn codex_debug_models_and_opencode_verbose_parse_authoritatively() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let codex_dir = dir.path().join(".codex");
+        std::fs::create_dir_all(&codex_dir).expect("create codex dir");
+        std::fs::write(
+            codex_dir.join("config.toml"),
+            "model = \"gpt-6.2-sol\"\nmodel_provider = \"openai\"\n",
+        )
+        .expect("write config");
+        std::fs::write(
+            codex_dir.join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-5.4-mini","display_name":"Stale","visibility":"list"}]}"#,
+        )
+        .expect("write stale cache");
+        let live_json = r#"{"models":[
+            {"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","visibility":"list","supported_in_api":true},
+            {"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","supported_in_api":true},
+            {"slug":"codex-hidden","display_name":"Hidden","visibility":"hide","supported_in_api":true},
+            {"slug":"gpt-old","display_name":"Old","visibility":"list","supported_in_api":false},
+            {"slug":"gpt-image-2","display_name":"Image","visibility":"list","supported_in_api":true}
+        ]}"#;
+        let models = list_codex_models_with(dir.path(), Some(live_json));
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["gpt-6.2-sol", "gpt-6.3-astra"]);
+        assert!(models[0].is_default);
+        assert!(!models[1].is_default);
+        assert_eq!(models[0].label.as_deref(), Some("GPT-6.2-Sol"));
+
+        let missing_default_cfg = "model = \"stale-config-model\"\n";
+        std::fs::write(codex_dir.join("config.toml"), missing_default_cfg).expect("write config");
+        let models = list_codex_models_with(dir.path(), Some(live_json));
+        assert!(!models.iter().any(|m| m.id == "stale-config-model"));
+
+        let verbose = r#"
+cliproxy/grok-4
+{
+  "id": "grok-4",
+  "api": { "id": "grok-4", "note": "has { brace }" },
+  "name": "Grok 4 (cliproxy)",
+  "providerID": "cliproxy"
+}
+opencode/amazon-ergo-1.0
+plain/no-json-model
+"#;
+        let parsed = parse_opencode_models(verbose);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].id, "cliproxy/grok-4");
+        assert_eq!(parsed[0].label.as_deref(), Some("Grok 4 (cliproxy)"));
+        assert_eq!(parsed[0].provider.as_deref(), Some("cliproxy"));
+        assert_eq!(parsed[1].id, "opencode/amazon-ergo-1.0");
+        assert_eq!(parsed[1].label, None);
+        assert_eq!(parsed[1].provider.as_deref(), Some("opencode"));
+        assert_eq!(parsed[2].id, "plain/no-json-model");
+        assert_eq!(parsed[2].provider.as_deref(), Some("plain"));
     }
 
     #[test]

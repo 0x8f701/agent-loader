@@ -2,10 +2,13 @@
 
 use std::env;
 use std::ffi::OsString;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use serde_json::Value;
 
 use crate::launcher::{self, CommandSpec, LaunchPlan, LauncherKind};
 use crate::tmux::NamedWindow;
@@ -40,6 +43,13 @@ pub(crate) fn run(options: LaunchOptions) -> Result<i32> {
                 Some(root) => create_worktree(root, &cwd, &name)?,
                 None => cwd.clone(),
             };
+            if let Err(error) = ensure_workspace_trusted(tool, &workdir, &home) {
+                eprintln!(
+                    "al launch: warning: could not pre-trust {} for {}: {error:#}",
+                    workdir.display(),
+                    tool.as_str()
+                );
+            }
             let (spec, fallback) = commands(
                 tool,
                 options.continue_session,
@@ -153,6 +163,14 @@ fn append_model_flag(spec: &mut CommandSpec, tool: LauncherKind, model: Option<&
     spec.args.push(OsString::from(model));
 }
 
+fn set_droid_term(spec: &mut CommandSpec, tool: LauncherKind) {
+    if tool == LauncherKind::Droid {
+        spec.env_set.retain(|(key, _)| key != "TERM");
+        spec.env_set
+            .push((OsString::from("TERM"), OsString::from("xterm-256color")));
+    }
+}
+
 fn commands(
     tool: LauncherKind,
     continuing: bool,
@@ -164,12 +182,15 @@ fn commands(
         return match launcher::build_launcher(tool, &[], home, cwd)? {
             LaunchPlan::Command(mut spec) => {
                 spec.cwd = Some(cwd.to_owned());
+                set_droid_term(&mut spec, tool);
                 append_model_flag(&mut spec, tool, model);
                 Ok((spec, None))
             }
             LaunchPlan::Fallback { mut primary, mut fallback } => {
                 primary.cwd = Some(cwd.to_owned());
                 fallback.cwd = Some(cwd.to_owned());
+                set_droid_term(&mut primary, tool);
+                set_droid_term(&mut fallback, tool);
                 append_model_flag(&mut primary, tool, model);
                 append_model_flag(&mut fallback, tool, model);
                 Ok((primary, Some(fallback)))
@@ -184,8 +205,295 @@ fn commands(
     if matches!(tool, LauncherKind::Droid | LauncherKind::Codex) {
         spec.env_remove.push(OsString::from("NO_COLOR"));
     }
+    set_droid_term(&mut spec, tool);
     append_model_flag(&mut spec, tool, model);
     Ok((spec, None))
+}
+
+fn codex_home_override() -> Option<PathBuf> {
+    env::var_os("CODEX_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn ensure_workspace_trusted(tool: LauncherKind, cwd: &Path, home: &Path) -> Result<()> {
+    ensure_workspace_trusted_with(tool, cwd, home, codex_home_override().as_deref())
+}
+
+fn ensure_workspace_trusted_with(
+    tool: LauncherKind,
+    cwd: &Path,
+    home: &Path,
+    codex_home: Option<&Path>,
+) -> Result<()> {
+    let canonical = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let cwd_str = canonical
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("workspace path is not valid UTF-8: {}", canonical.display()))?;
+    match tool {
+        LauncherKind::Antigravity => {
+            let path = home.join(".gemini").join("antigravity-cli").join("settings.json");
+            ensure_json_array_trust(&path, "trustedWorkspaces", cwd_str)
+        }
+        LauncherKind::Claude => {
+            let path = home.join(".claude.json");
+            ensure_claude_trust(&path, cwd_str)
+        }
+        LauncherKind::Codex => {
+            let path = match codex_home {
+                Some(dir) => dir.join("config.toml"),
+                None => home.join(".codex").join("config.toml"),
+            };
+            ensure_codex_trust(&path, cwd_str)
+        }
+        LauncherKind::Droid => {
+            let path = home.join(".factory").join("settings.json");
+            ensure_droid_trust(&path, cwd_str)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn resolve_trust_write_target(path: &Path) -> Result<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path)
+            .with_context(|| format!("resolving symlinked trust config {}", path.display())),
+        Ok(meta) if !meta.is_file() => {
+            bail!("trust config {} is not a regular file", path.display())
+        }
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(err) => Err(err).with_context(|| format!("inspecting trust config {}", path.display())),
+    }
+}
+
+fn read_trust_json_object(target: &Path) -> Result<serde_json::Map<String, Value>> {
+    match fs::read_to_string(target) {
+        Ok(raw) => {
+            let value: Value = serde_json::from_str(&raw)
+                .with_context(|| format!("parsing trust config {}", target.display()))?;
+            match value {
+                Value::Object(map) => Ok(map),
+                _ => bail!("trust config {} is not a JSON object", target.display()),
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
+        Err(err) => Err(err).with_context(|| format!("reading trust config {}", target.display())),
+    }
+}
+
+fn write_trust_target(target: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating trust config directory {}", parent.display()))?;
+    }
+    crate::fs::atomic_write_bytes(target, bytes)
+}
+
+fn write_trust_json(target: &Path, map: &serde_json::Map<String, Value>) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(&Value::Object(map.clone()))
+        .with_context(|| format!("serializing trust config {}", target.display()))?;
+    bytes.push(b'\n');
+    write_trust_target(target, &bytes)
+}
+
+fn ensure_json_array_trust(path: &Path, key: &str, cwd: &str) -> Result<()> {
+    let target = resolve_trust_write_target(path)?;
+    let mut map = read_trust_json_object(&target)?;
+    match map.get_mut(key) {
+        Some(Value::Array(items)) => {
+            if items.iter().any(|item| item.as_str() == Some(cwd)) {
+                return Ok(());
+            }
+            items.push(Value::String(cwd.to_owned()));
+        }
+        Some(_) => bail!(
+            "trust config {} has non-array field {key:?}",
+            target.display()
+        ),
+        None => {
+            map.insert(key.to_owned(), Value::Array(vec![Value::String(cwd.to_owned())]));
+        }
+    }
+    write_trust_json(&target, &map)
+}
+
+fn ensure_droid_trust(path: &Path, cwd: &str) -> Result<()> {
+    let target = resolve_trust_write_target(path)?;
+    let mut map = read_trust_json_object(&target)?;
+    let folders = match map
+        .entry("trustedFolders".to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+    {
+        Value::Object(folders) => folders,
+        _ => bail!(
+            "trust config {} has non-object field \"trustedFolders\"",
+            target.display()
+        ),
+    };
+    if folders.contains_key(cwd) {
+        return Ok(());
+    }
+    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut entry = serde_json::Map::new();
+    entry.insert("trustedAt".to_owned(), Value::String(timestamp));
+    folders.insert(cwd.to_owned(), Value::Object(entry));
+    write_trust_json(&target, &map)
+}
+
+fn ensure_claude_trust(path: &Path, cwd: &str) -> Result<()> {
+    let target = resolve_trust_write_target(path)?;
+    let mut map = read_trust_json_object(&target)?;
+    let projects = match map
+        .entry("projects".to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+    {
+        Value::Object(projects) => projects,
+        _ => bail!(
+            "trust config {} has non-object field \"projects\"",
+            target.display()
+        ),
+    };
+    let project = match projects
+        .entry(cwd.to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+    {
+        Value::Object(project) => project,
+        _ => bail!(
+            "trust config {} has non-object entry for project {:?}",
+            target.display(),
+            cwd
+        ),
+    };
+    if project.get("hasTrustDialogAccepted").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    project.insert("hasTrustDialogAccepted".to_owned(), Value::Bool(true));
+    write_trust_json(&target, &map)
+}
+
+fn escape_toml_basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{08}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            ch if (ch as u32) < 0x20 || ch == '\u{7f}' => {
+                out.push_str(&format!("\\u{:04x}", ch as u32));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+fn strip_toml_inline_comment(value: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in value.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return &value[..idx],
+            _ => {}
+        }
+    }
+    value
+}
+
+fn ensure_codex_trust(path: &Path, cwd: &str) -> Result<()> {
+    let target = resolve_trust_write_target(path)?;
+    let existing = match fs::read_to_string(&target) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading trust config {}", target.display()));
+        }
+    };
+    let header = format!("[projects.\"{}\"]", escape_toml_basic_string(cwd));
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    let had_trailing_newline = existing.ends_with('\n');
+    let mut section_idx: Option<usize> = None;
+    let mut trust_line_idx: Option<usize> = None;
+    let mut in_section = false;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = strip_toml_inline_comment(line).trim();
+        if trimmed == header {
+            section_idx = Some(idx);
+            in_section = true;
+            continue;
+        }
+        if in_section {
+            if trimmed.starts_with('[') {
+                break;
+            }
+            if let Some((key, raw_val)) = trimmed.split_once('=') {
+                if key.trim() == "trust_level" {
+                    let val = raw_val.trim();
+                    if val == "\"trusted\"" || val == "'trusted'" {
+                        return Ok(());
+                    }
+                    trust_line_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+    }
+
+    let updated = match (section_idx, trust_line_idx) {
+        (Some(_), Some(line_idx)) => {
+            lines[line_idx] = "trust_level = \"trusted\"".to_owned();
+            let mut out = lines.join("\n");
+            if had_trailing_newline || !out.is_empty() {
+                out.push('\n');
+            }
+            out
+        }
+        (Some(hdr_idx), None) => {
+            lines.insert(hdr_idx + 1, "trust_level = \"trusted\"".to_owned());
+            let mut out = lines.join("\n");
+            if had_trailing_newline || !out.is_empty() {
+                out.push('\n');
+            }
+            out
+        }
+        (None, _) => {
+            let mut out = existing;
+            if !out.is_empty() {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+            out.push_str(&header);
+            out.push_str("\ntrust_level = \"trusted\"\n");
+            out
+        }
+    };
+    write_trust_target(&target, updated.as_bytes())
 }
 
 fn repo_root(cwd: &Path) -> Result<PathBuf> {
@@ -333,6 +641,11 @@ mod tests {
             let expected = crate::new::launch_argv(Some(tool));
             assert_eq!(spec.program, expected[0]);
             assert_eq!(spec.args, expected[1..]);
+            if tool == LauncherKind::Droid {
+                assert!(spec
+                    .env_set
+                    .contains(&(OsString::from("TERM"), OsString::from("xterm-256color"))));
+            }
             assert!(fallback.is_none());
         }
     }
@@ -379,5 +692,126 @@ mod tests {
         assert!(validate(&options).is_err());
         options.no_attach = false;
         assert!(validate(&options).is_ok());
+    }
+
+    #[test]
+    fn ensure_workspace_trusted_creates_merges_and_stays_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let codex_home = dir.path().join("custom-codex");
+        let ws = dir.path().join("workspace with \"quote\"");
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ws_str = ws_canon.to_str().unwrap();
+
+        ensure_workspace_trusted_with(LauncherKind::Antigravity, &ws, &home, None).unwrap();
+        ensure_workspace_trusted_with(LauncherKind::Antigravity, &ws, &home, None).unwrap();
+        let agy_path = home.join(".gemini/antigravity-cli/settings.json");
+        let agy: Value = serde_json::from_str(&fs::read_to_string(&agy_path).unwrap()).unwrap();
+        assert_eq!(agy["trustedWorkspaces"], serde_json::json!([ws_str]));
+
+        let claude_path = home.join(".claude.json");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            &claude_path,
+            serde_json::json!({
+                "theme": "dark",
+                "projects": {
+                    ws_str: { "allowedTools": ["Read"] },
+                    "other": { "hasTrustDialogAccepted": false }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        ensure_workspace_trusted_with(LauncherKind::Claude, &ws, &home, None).unwrap();
+        ensure_workspace_trusted_with(LauncherKind::Claude, &ws, &home, None).unwrap();
+        let claude: Value = serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();
+        assert_eq!(claude["theme"], "dark");
+        assert_eq!(claude["projects"][ws_str]["hasTrustDialogAccepted"], true);
+        assert_eq!(claude["projects"][ws_str]["allowedTools"], serde_json::json!(["Read"]));
+        assert_eq!(claude["projects"]["other"]["hasTrustDialogAccepted"], false);
+
+        let codex_path = codex_home.join("config.toml");
+        fs::create_dir_all(&codex_home).unwrap();
+        let escaped = escape_toml_basic_string(ws_str);
+        fs::write(
+            &codex_path,
+            format!("model = \"gpt-6.2-sol\"\n\n[projects.\"{escaped}\"]\ntrust_level = \"untrusted\"\n"),
+        )
+        .unwrap();
+        ensure_workspace_trusted_with(LauncherKind::Codex, &ws, &home, Some(&codex_home)).unwrap();
+        let after_update = fs::read_to_string(&codex_path).unwrap();
+        assert!(after_update.contains("model = \"gpt-6.2-sol\""));
+        assert!(after_update.contains(&format!("[projects.\"{escaped}\"]\ntrust_level = \"trusted\"")));
+        ensure_workspace_trusted_with(LauncherKind::Codex, &ws, &home, Some(&codex_home)).unwrap();
+        assert_eq!(fs::read_to_string(&codex_path).unwrap(), after_update);
+
+        let ws2 = dir.path().join("second-ws");
+        fs::create_dir_all(&ws2).unwrap();
+        let ws2_canon = fs::canonicalize(&ws2).unwrap();
+        let ws2_str = ws2_canon.to_str().unwrap();
+        ensure_workspace_trusted_with(LauncherKind::Codex, &ws2, &home, Some(&codex_home)).unwrap();
+        let after_append = fs::read_to_string(&codex_path).unwrap();
+        assert!(after_append.contains(&format!("[projects.\"{}\"]\ntrust_level = \"trusted\"", escape_toml_basic_string(ws2_str))));
+        assert!(after_append.contains(&format!("[projects.\"{escaped}\"]\ntrust_level = \"trusted\"")));
+
+        let factory_path = home.join(".factory/settings.json");
+        fs::create_dir_all(factory_path.parent().unwrap()).unwrap();
+        fs::write(
+            &factory_path,
+            r#"{"customModels":[],"trustedFolders":{"existing":{"trustedAt":"2026-01-01T00:00:00.000Z"}}}"#,
+        )
+        .unwrap();
+        ensure_workspace_trusted_with(LauncherKind::Droid, &ws, &home, None).unwrap();
+        let after_factory = fs::read_to_string(&factory_path).unwrap();
+        let factory: Value = serde_json::from_str(&after_factory).unwrap();
+        assert_eq!(factory["customModels"], serde_json::json!([]));
+        assert_eq!(
+            factory["trustedFolders"]["existing"]["trustedAt"],
+            "2026-01-01T00:00:00.000Z"
+        );
+        let ts = factory["trustedFolders"][ws_str]["trustedAt"]
+            .as_str()
+            .expect("trustedAt string");
+        assert!(ts.ends_with('Z') && ts.contains('T'));
+        ensure_workspace_trusted_with(LauncherKind::Droid, &ws, &home, None).unwrap();
+        assert_eq!(fs::read_to_string(&factory_path).unwrap(), after_factory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_workspace_trusted_preserves_symlinks_and_rejects_corrupt_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let dotfiles = dir.path().join("dotfiles");
+        let ws = dir.path().join("proj");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&dotfiles).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ws_str = ws_canon.to_str().unwrap();
+
+        let real_factory = dotfiles.join("factory-settings.json");
+        fs::write(&real_factory, r#"{"keep":1}"#).unwrap();
+        let link_dir = home.join(".factory");
+        fs::create_dir_all(&link_dir).unwrap();
+        let link_path = link_dir.join("settings.json");
+        std::os::unix::fs::symlink(&real_factory, &link_path).unwrap();
+
+        ensure_workspace_trusted_with(LauncherKind::Droid, &ws, &home, None).unwrap();
+        assert!(fs::symlink_metadata(&link_path).unwrap().file_type().is_symlink());
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&real_factory).unwrap()).unwrap();
+        assert_eq!(parsed["keep"], 1);
+        let ts = parsed["trustedFolders"][ws_str]["trustedAt"]
+            .as_str()
+            .expect("trustedAt string");
+        assert!(ts.ends_with('Z') && ts.contains('T'));
+
+        let corrupt_agy = home.join(".gemini/antigravity-cli/settings.json");
+        fs::create_dir_all(corrupt_agy.parent().unwrap()).unwrap();
+        fs::write(&corrupt_agy, "{not valid json").unwrap();
+        assert!(ensure_workspace_trusted_with(LauncherKind::Antigravity, &ws, &home, None).is_err());
+        assert_eq!(fs::read_to_string(&corrupt_agy).unwrap(), "{not valid json");
     }
 }

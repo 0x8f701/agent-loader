@@ -819,6 +819,29 @@ fn dispatch_launcher(
             return exit_with(error.exit_code());
         }
     };
+    let is_info_flag = argv
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| matches!(arg.to_str(), Some("-h" | "--help" | "-V" | "--version")));
+    if !is_info_flag && !matches!(plan, crate::launcher::LaunchPlan::Remote { .. }) {
+        let trust_cwd = match &plan {
+            crate::launcher::LaunchPlan::Command(spec) => spec.cwd.as_deref().unwrap_or(&cwd),
+            crate::launcher::LaunchPlan::Fallback { primary, .. } => {
+                primary.cwd.as_deref().unwrap_or(&cwd)
+            }
+            crate::launcher::LaunchPlan::Tmux { command, .. } => {
+                command.cwd.as_deref().unwrap_or(&cwd)
+            }
+            crate::launcher::LaunchPlan::Remote { .. } => &cwd,
+        };
+        if let Err(error) = crate::launch::ensure_workspace_trusted(kind, trust_cwd, &home) {
+            eprintln!(
+                "al {}: warning: could not pre-trust {}: {error:#}",
+                kind.as_str(),
+                trust_cwd.display()
+            );
+        }
+    }
     match crate::launcher::execute_plan(&plan) {
         Ok(code) => exit_with(code),
         Err(error) => {
